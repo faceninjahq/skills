@@ -4,7 +4,7 @@
 Standard library only, Python 3.9+, Linux, macOS and Windows (`python faceninja.py ...`).
 
   faceninja.py login [--no-wait]           sign in: approve a code in the browser, a new API key is saved
-  faceninja.py whoami | balance            who is signed in, heads left (balance: and auto-reload)
+  faceninja.py whoami | balance            who is signed in, credits left (and the heads they make; balance: and auto-reload)
   faceninja.py make PHOTO... [--name N] [--formats glb,zip] [--out DIR] [--no-wait] [--max-wait S]
   faceninja.py make --scan PHOTO... [--focal-length auto|MM] [--texture pbr|raw] [--no-cleanup] ...
                                            a scan (beta): 2 to 15 photos of one session
@@ -15,6 +15,7 @@ Standard library only, Python 3.9+, Linux, macOS and Windows (`python faceninja.
   faceninja.py update [--check | --rollback]  update the skill now (it also updates itself, at most hourly)
   faceninja.py guidance                     the server's current rules and notices for agents
   faceninja.py attest [--check | --revoke]  the user's promise about the photos, asked once per computer (see below)
+  faceninja.py confirm ID [--confirmed-by-user | --decline] [--wait]   answer a paused head's confirmation (exit 76)
 
 Before the first head on a computer the user must confirm, themselves, that they have the right to use the photos and
 the consent of each person shown, that everyone shown is 18 or older, and that they follow the Content & Likeness
@@ -30,11 +31,13 @@ The API key comes from FACENINJA_API_KEY, else from the credentials file `login`
 (~/.config/faceninja/credentials.json, %APPDATA%\\FaceNinja\\credentials.json on Windows). Keys are never printed.
 
 Exit codes: 0 ok, 1 error, 2 bad usage, 3 needs the user's confirmation (--yes, or `attest`), 4 not signed in or sign-in refused,
-5 not enough heads on the balance, 6 the head failed (it goes back to your balance), 75 still running or still waiting (run the command again).
+5 not enough credits on the balance, 6 the head failed (its credits go back to your balance), 75 still running or still waiting (run the command again),
+76 the head waits for the user's confirmation about the person in the photos (show them the statement; see `confirm`).
 """
 import argparse
 import calendar
 import hashlib
+import datetime
 import http.client
 import json
 import mimetypes
@@ -45,6 +48,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -53,10 +57,38 @@ import uuid
 import webbrowser
 from pathlib import Path
 
-__version__ = "1.4.11"  # 1.4.10: docs only: the scan shooting advice follows the capture check (about 20 to 30 degrees to
+__version__ = "1.8.4"   # 1.8.4: guidance only: SKILL.md says 14 free sample heads (eight Real-life detail, six Creator style); 1.8.3: guidance only: SKILL.md and reference/api.md tell the person to take off glasses (even clear ones), hats and
+                        #        face jewellery and to keep hair off the face before the photos. Commands are unchanged.
+                        # 1.8.2: status, make and batch say when a head that is still processing has its 3D preview ready (viewer_ready_at);
+                        #        nothing else changes: the formats still wait for completed (a file asked for too early is exit 75 head_not_ready).
+                        # 1.8.1: reference only (the optional account profile).
+                        # 1.8.0: make takes --sex auto|female|male: the person's sex for the neck, shoulders and groom recipe (auto, the
+                        #        default, reads it from the photos and sends nothing). make --main PHOTO makes that photo the main one
+                        #        (main_photo_id); without it, a first photo turned 25 degrees or more next to a front photo gets a note
+                        #        (the builder then uses the front photo by itself).
+                        # 1.7.0: make and batch take --refine (0 to 30) and --makeup LOOK [--makeup-option KEY=VALUE ...]; download takes
+                        #        --makeup (a look on a finished head: one a head, free during the beta; builders_busy is exit 75) and
+                        #        --version N (an earlier version of the head); status shows the head's versions and its look.
+                        # 1.6.1: SKILL.md says when scan is switched off (not_available).
+                        # 1.6.0: credits: the balance, every cost and the confirmation rule are shown in credits with the heads next to
+                        #        them ("500 credits (5 heads)"; 1 head = 100 credits, USD 9.99 per 100 credits). The CLI divides by the server's
+                        #        own prices.credits_per_head (else prices.head, which older servers set to 1500) and takes the dollar price from
+                        #        prices.price_per_head (else credits / credits_per_usd). Commands and exit codes are unchanged.
+                        # 1.5.2: an unsure public-figure check pauses the head as awaiting_confirmation; make/status --wait stop with exit 76 and show
+                        #        the statement; new `confirm ID --confirmed-by-user` (or --decline) answers it, then --wait resumes and downloads
+                        # 1.5.1: docs only: the master is kept 90 days (was 1 year) in reference/api.md
+                        # 1.5.0: `samples` lists the free sample heads only; they download on the website only (samples --download
+                        #        answers samples_web_only and names the samples page); whoami shows the terms state from
+                        #        /v1/account, and make/batch stop before uploading when the account must accept new terms;
+                        #        a photo over 2048 px on the long side is uploaded as a JPEG copy at 2048 px (photo_conversion_required)
+                        # 1.4.15: status lines show the stage and the expected finish (stage_detail, eta_at, eta_low/high)
+                        # 1.4.13: a photo the upload check refuses is photo_not_accepted; --json errors carry its kind
+                        # 1.4.12: docs only: sign-up on faceninja.net is open to anyone (no invitation)
+                        # 1.4.11: docs only: the Creator Kit is included with the first purchase
+                        # 1.4.10: docs only: the scan shooting advice follows the capture check (about 20 to 30 degrees to
                         #         each side at least; about 9 photos within 60 degrees of the front measure best)
                         # 1.4.9: where auto-reload is not offered (Link), balance says so and names the one-click top-up
-                        # 1.4.8: balance and costs are printed in heads ("4.25 heads", "1 head ($15)"), from the `heads` field of
+                        # 1.4.8: balance and costs are printed in heads ("4.25 heads", "1 head (USD 15)" in the old unit), from the `heads` field of
                         #        /v1/account (older servers: credits / prices.head); the JSON keeps `credits` and adds `heads`
                         # 1.4.7: automatic checks: hints for the refusals public_figure and likeness_unverified; neutral
                         #        wording for a head that waits on its Factory page; the balance without a dollar value
@@ -67,7 +99,7 @@ __version__ = "1.4.11"  # 1.4.10: docs only: the scan shooting advice follows th
                         # 1.4.2: MIT licence (LICENSE file in the package; installers and updates carry it); help and docs cover
                         #        heads from your own photos only
                         # 1.4.1: refreshed photo-head instructions and links; example polling loops stop on a status that needs the user.
-                        # 1.4.0: says "test mode" on the test environment (sandbox.faceninja.net); `samples` lists without signing in
+                        # 1.4.0: says "test mode" on the test environment; `samples` lists without signing in
                         # 1.3.0: the user's attestation for the photos, asked once per computer and sent with every head; `samples` (the
                         #        free sample heads); heads take 10 to 20 minutes (hints, waiting text), hints for greyscale and blurry photos;
                         # 1.2.0: updates itself, shows the server's guidance; 401 is exit 4 everywhere, downloads retry and resume,
@@ -75,8 +107,13 @@ __version__ = "1.4.11"  # 1.4.10: docs only: the scan shooting advice follows th
 
 DEFAULT_BASE = "https://faceninja.net"
 MAX_PHOTOS = 15
+USED_PHOTOS = 8             # up to 8 photos make the head; with more, the server picks the 8 that show the most directions
+REFINE_MAX = 30             # options.refine: a whole percent, 0 (default: exactly as in the photos) to 30
+MAKEUP_LOOKS = ("none", "natural", "cloud", "glass", "clean", "soft_glam", "latte", "flush", "douyin", "smoky", "groomed")
+MAKEUP_OPTION_KEYS = ("intensity", "tone", "tone_amount", "coverage", "lip_color", "blush_color")
 MAX_PHOTO_BYTES = 25 * 1024 * 1024
 BATCH_CONFIRM_ABOVE = 5
+HEAD_CREDITS = 100   # credits in one head; the CLI always uses the server's own prices.credits_per_head (older servers: 1500)
 FORMATS = {"glb": "glb", "fbx": "fbx", "obj": "obj", "stl": "stl", "ply": "ply", "zip": "metahuman_zip", "metahuman_zip": "metahuman_zip"}
 ALL_FORMATS = ["glb", "fbx", "obj", "stl", "ply", "metahuman_zip"]
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
@@ -103,6 +140,7 @@ DOWNLOAD_TRIES = 3          # a download cut short is retried (and resumed) this
 LONG_RETRY_AFTER_S = 90     # a server that asks for a longer pause than this is not waited for: the command fails and says how long
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFIRM, EXIT_AUTH, EXIT_CREDITS, EXIT_FAILED, EXIT_PENDING = 0, 1, 2, 3, 4, 5, 6, 75
+EXIT_LIKENESS = 76   # the head waits for the user's confirmation about the person in the photos
 
 # The promise the user makes once per computer. A new version asks again.
 ATTESTATION_VERSION = "2026-10-25"
@@ -153,8 +191,8 @@ def usd(amount):
 
 
 def usd_short(amount):
-    """$15 for a whole number of dollars, else $14.50."""
-    amount = float(amount or 0)
+    """$50 for a whole number of dollars, else $9.99 (rounded to cents first, so 9.99 * 5 is $49.95)."""
+    amount = round(float(amount or 0), 2)
     return "${:,.0f}".format(amount) if amount == int(amount) else "${:,.2f}".format(amount)
 
 
@@ -162,10 +200,11 @@ def _clean(h):
     return int(h) if h == int(h) else h
 
 
-def heads_of(units, per_head=1500):
-    """A balance in heads: the internal units (`credits`) / `prices.head`, cut toward zero at two decimals, so it never
-    overstates (6,375 -> 4.25, 1 -> 0, -7,500 -> -5). The server's `heads` field is the same number; this is for servers without it."""
-    per = int(per_head) if per_head and per_head > 0 else 1500
+def heads_of(units, per_head=HEAD_CREDITS):
+    """A balance in heads: the credits / the server's credits per head, cut toward zero at two decimals, so it never
+    overstates (425 -> 4.25, 1 -> 0.01, -500 -> -5; 6,375 on a server that counts 1,500 to a head -> 4.25). The server's `heads`
+    field is the same number; this is for servers without it."""
+    per = int(per_head) if per_head and per_head > 0 else HEAD_CREDITS
     c = int(units or 0)
     cents = abs(c) * 100 // per
     return _clean(-cents / 100.0 if c < 0 else cents / 100.0)
@@ -176,6 +215,12 @@ def heads_text(h):
     h = float(h or 0)
     n = "{:,.2f}".format(abs(h)).rstrip("0").rstrip(".")
     return "{}{} {}".format("-" if h < 0 else "", n, "head" if abs(h) == 1 else "heads")
+
+
+def credits_text(units, per_head=HEAD_CREDITS):
+    """'500 credits (5 heads)', '100 credits (1 head)', '1 credit (0.01 heads)': credits first, the heads they make next to them."""
+    c = int(units or 0)
+    return "{}{:,} {} ({})".format("-" if c < 0 else "", abs(c), "credit" if abs(c) == 1 else "credits", heads_text(heads_of(c, per_head)))
 
 
 def _number(v):
@@ -325,7 +370,7 @@ class Api:
                                   status=401, request_id=err.get("request_id"))
                 # a re-download limit lasts hours, and a long Retry-After (the per-network sign-in limit says 10 minutes) would run
                 # past an agent's shell timeout in silence: say so instead of retrying
-                if (attempt <= retries and (e.code == 429 or e.code in (500, 502, 503, 504)) and err.get("code") != "redownload_limited"
+                if (attempt <= retries and (e.code == 429 or e.code in (500, 502, 503, 504)) and err.get("code") not in ("redownload_limited", "makeup_limit")
                         and retry_after <= LONG_RETRY_AFTER_S):
                     wait = min(max(retry_after, 2 ** attempt), 60)
                     if self.out:
@@ -336,7 +381,12 @@ class Api:
                 if e.code == 429 and not hint:
                     hint = "Wait {} s, then run the same command again.".format(retry_after) if retry_after else "Wait a minute, then run the same command again."
                 raise FNError(err.get("message") or "HTTP {} from {}".format(e.code, path), code=err.get("code") or "http_{}".format(e.code),
-                              hint=hint, status=e.code, request_id=err.get("request_id"), data={"retry_after": retry_after})
+                              hint=hint, status=e.code, request_id=err.get("request_id"),
+                              data=dict({"retry_after": retry_after}, **({"kind": err["kind"]} if err.get("kind") else {}),
+                                        # 1.5.0: terms_not_accepted names the version to accept and where
+                                        **{k: err[k] for k in ("terms_version", "accepted_version", "terms_url", "terms_changes", "accept_url") if k in err},
+                                        # 1.7.0: makeup_limit lists the looks already made
+                                        **{k: err[k] for k in ("limit", "looks") if k in err}))
             except (urllib.error.URLError, http.client.HTTPException, OSError) as e:   # URLError, a cut-off answer (IncompleteRead), TLS and socket errors
                 if attempt <= retries:
                     wait = min(2 ** attempt, 30)
@@ -421,7 +471,8 @@ class Api:
                     reason = "HTTP {}".format(e.code)
                 elif err.get("code"):     # FaceNinja refused the file itself (the video check runs on the stored bytes)
                     raise FNError(err.get("message") or "The upload of {} was refused: HTTP {}.".format(path.name, e.code), code=err["code"],
-                                  status=e.code, request_id=err.get("request_id"), hint=err.get("hint"))
+                                  status=e.code, request_id=err.get("request_id"), hint=err.get("hint"),
+                                  data={"kind": err["kind"]} if err.get("kind") else None)
                 else:                     # the storage link refused the transfer (expired, or a header it did not sign)
                     raise FNError("The upload of {} was refused: HTTP {}.".format(path.name, e.code), code="upload_failed", status=e.code,
                                   hint="Nothing was charged. Run the same command again; it asks for a new upload link.")
@@ -506,6 +557,32 @@ def account(api):
         raise
 
 
+def terms_problem(a, base):
+    """1.5.0: an FNError when /v1/account says the account has not accepted the current terms (heads would be refused with
+    terms_not_accepted), so make and batch stop before uploading anything; None when they are current or the server is older."""
+    t = a.get("terms") if isinstance(a, dict) else None
+    if not isinstance(t, dict) or t.get("current") is not False:
+        return None
+    base = base.rstrip("/")
+    url = t.get("url") or "{}/legal/terms-of-service".format(base)
+    accept = t.get("accept_url") or "{}/factory".format(base)
+    msg = ("FaceNinja's terms changed (version {}; this account accepted {}).".format(t.get("version"), t.get("accepted_version"))
+           if t.get("accepted_version") else "This account has not accepted FaceNinja's terms (version {}) yet.".format(t.get("version")))
+    hint = "Ask the user to read the terms at {} and accept them once at {} (one checkbox), then run this again. Nothing was uploaded.{}".format(
+        url, accept, " What changed: {}".format(t["changes"]) if t.get("changes") else "")
+    return FNError(msg, code="terms_not_accepted", exit_code=EXIT_CONFIRM, hint=hint, data={"terms": t})
+
+
+def terms_line(a):
+    t = a.get("terms") if isinstance(a, dict) else None
+    if not isinstance(t, dict):
+        return ""
+    if t.get("current"):
+        return "\nTerms: version {} accepted.".format(t.get("version"))
+    return "\nTerms: version {} NOT accepted yet; heads are refused until the user accepts it at {} (terms: {}).{}".format(
+        t.get("version"), t.get("accept_url"), t.get("url"), " What changed: {}".format(t["changes"]) if t.get("changes") else "")
+
+
 def video_scans_open(api):
     """Whether the server takes a scan from one video now (prices.scan_video in /v1/account, the same switch
     as /api/me's; a server without the field takes none)."""
@@ -513,14 +590,24 @@ def video_scans_open(api):
 
 
 def head_price(acct):
-    """(internal units one head uses, its price in US dollars). One head is one head from the balance; the units only
-    convert a balance into heads for servers that do not send `heads`."""
+    """(credits one head uses, its price in US dollars). The credits come from the server itself (`prices.credits_per_head`, else
+    `prices.head`: 100 now, 1500 on older servers), so every division matches the server. The dollars are `prices.price_per_head`
+    (9.99); a server without it gets credits / `credits_per_usd` (100 / 10.01, or 1500 / 100 on an older server), to cents."""
     p = acct.get("prices") or {}
-    credits = int(p.get("head") or 1500)
+    credits = HEAD_CREDITS
+    for k in ("credits_per_head", "head"):
+        if _number(p.get(k)) and p.get(k) >= 1:
+            credits = int(p[k])
+            break
     dollars = p.get("price_per_head")
-    if not isinstance(dollars, (int, float)) or isinstance(dollars, bool) or dollars <= 0:
-        dollars = credits / float(p.get("credits_per_usd") or 100)   # a server without price_per_head
+    if not _number(dollars) or dollars <= 0:
+        dollars = round(credits / float(p.get("credits_per_usd") or 10.01), 2)   # a server without price_per_head
     return credits, float(dollars)
+
+
+def price_line(per_head, head_usd):
+    """The line every balance and price shows: '1 head = 100 credits; USD 9.99 per 100 credits in every pack.'"""
+    return "1 head = {:,} credits; {} per {:,} credits in every pack.".format(per_head, "USD " + usd_short(head_usd)[1:], per_head)
 
 
 # ---- login / whoami / balance / logout ------------------------------------------------------------------------------
@@ -609,9 +696,9 @@ def cmd_whoami(args, out):
     price, _ = head_price(a)
     out.result({"ok": True, "email": a.get("email"), "account_id": a.get("id"), "key_prefix": key_prefix(api.key), "key_source": api.key_source,
                 "base_url": args.base, "heads": balance_heads(a, price), "held_heads": held_heads(a, price), "credits": a.get("credits"),
-                "held_credits": a.get("held_credits"), "head_price": price},
-               "Signed in to {} as {}\nKey {} from {}\nBalance: {}".format(
-                   args.base, a.get("email"), key_prefix(api.key), api.key_source, heads_text(balance_heads(a, price))))
+                "held_credits": a.get("held_credits"), "head_price": price, "credits_per_head": price, "terms": a.get("terms")},
+               "Signed in to {} as {}\nKey {} from {}\nBalance: {}{}".format(
+                   args.base, a.get("email"), key_prefix(api.key), api.key_source, credits_text(a.get("credits"), price), terms_line(a)))
 
 
 def auto_reload(api):
@@ -625,7 +712,7 @@ def auto_reload(api):
         raise
 
 
-def auto_reload_line(r, per_head=1500):
+def auto_reload_line(r, per_head=HEAD_CREDITS):
     if not r:
         return None, ""
     on = bool(r.get("enabled"))
@@ -636,7 +723,7 @@ def auto_reload_line(r, per_head=1500):
             "max_reloads_per_month": r.get("max_reloads_per_month"), "max_usd_per_month": r.get("max_usd_per_month")}
     if not on and r.get("available") is False:
         # 1.4.9: heads sold through Link have no auto-reload; a low balance gets a one-click top-up the account holder confirms
-        return info, ("\nAuto-reload: not offered. When the balance runs low, Factory > Billing offers a one-click top-up,"
+        return info, ("\nAuto-reload: not offered. When the balance runs low, Factory > Billing offers a one-click credit purchase,"
                       " which the account holder confirms on the payment page.")
     if not on:
         why = {"declined": " (turned off after a declined payment)", "agreement_canceled": " (the payment method was removed)"}.get(r.get("off_reason") or "", "")
@@ -644,7 +731,7 @@ def auto_reload_line(r, per_head=1500):
     cap = " Monthly limit reached until {}.".format(((r.get("this_month") or {}).get("resets_at") or "")[:10]) if r.get("state") == "cap_reached" else ""
     return info, ("\nAuto-reload: on. Below {} it buys {} for ${}; {} of {} top-ups used this month.{}\n"
                   "A head the balance cannot pay waits for the top-up (stage waiting_for_payment).").format(
-        heads_text(info["threshold_heads"]), heads_text(info["heads_per_reload"]), r.get("amount"), info["reloads_this_month"] or 0, r.get("max_reloads_per_month"), cap)
+        credits_text(r.get("threshold_credits"), per_head), credits_text(per_reload, per_head), r.get("amount"), info["reloads_this_month"] or 0, r.get("max_reloads_per_month"), cap)
 
 
 def cmd_balance(args, out):
@@ -655,10 +742,11 @@ def cmd_balance(args, out):
     bal, held = balance_heads(a, price), held_heads(a, price)
     ar, ar_text = auto_reload_line(auto_reload(api), price)
     out.result({"ok": True, "heads": bal, "held_heads": held, "credits": c, "held_credits": a.get("held_credits"), "head_price": price,
-                "head_price_usd": head_usd, "heads_affordable": max(0, c) // price, "buy_url": args.base + "/factory#/billing", "auto_reload": ar},
-               "{} on your balance: enough for {}. A head costs {} ({}).{}{}\nBuy heads: {}/factory#/billing".format(
-                   heads_text(bal), heads_text(max(0, c) // price), heads_text(1), usd_short(head_usd),
-                   "\nHeld by heads in progress: {}.".format(heads_text(held)) if (a.get("held_credits") or held) else "", ar_text, args.base))
+                "credits_per_head": price, "head_price_usd": head_usd, "heads_affordable": max(0, c) // price,
+                "buy_url": args.base + "/factory#/billing", "auto_reload": ar},
+               "{} on your balance: enough for {}. A head costs {}, {}.\n{}{}{}\nBuy credits: {}/factory#/billing".format(
+                   credits_text(c, price), heads_text(max(0, c) // price), credits_text(price, price), usd_short(head_usd), price_line(price, head_usd),
+                   "\nHeld by heads in progress: {}.".format(credits_text(a.get("held_credits") or 0, price)) if (a.get("held_credits") or held) else "", ar_text, args.base))
 
 
 def cmd_logout(args, out):
@@ -699,11 +787,196 @@ def parse_formats(s):
     return list(dict.fromkeys(out))
 
 
+def parse_makeup(look, pairs, flag="--makeup"):
+    """--makeup LOOK and --makeup-option KEY=VALUE ... -> (look, options) as the API takes them; (None, {}) without a look."""
+    if not look:
+        if pairs:
+            raise FNError("--makeup-option needs --makeup LOOK.", code="invalid_request", exit_code=EXIT_USAGE)
+        return None, {}
+    look = look.strip().lower()
+    if look not in MAKEUP_LOOKS:
+        raise FNError("Unknown makeup look {!r}. Looks: {}.".format(look, ", ".join(MAKEUP_LOOKS)), code="invalid_request", exit_code=EXIT_USAGE)
+    opts = {}
+    for p in pairs or []:
+        k, sep, v = p.partition("=")
+        k, v = k.strip().lower().replace("-", "_"), v.strip()
+        if not sep or k not in MAKEUP_OPTION_KEYS or not v:
+            raise FNError("--makeup-option is KEY=VALUE with KEY one of {} (got {!r}).".format(", ".join(MAKEUP_OPTION_KEYS), p),
+                          code="invalid_request", exit_code=EXIT_USAGE)
+        if k in ("intensity", "tone_amount"):
+            try:
+                n = float(v)
+            except ValueError:
+                n = -1.0
+            if not 0 <= n <= 1:
+                raise FNError("makeup {} is a number from 0 to 1 (got {!r}).".format(k, v), code="invalid_request", exit_code=EXIT_USAGE)
+            v = n
+        opts[k] = v
+    if look == "none" and opts:
+        raise FNError("--makeup none takes no --makeup-option.", code="invalid_request", exit_code=EXIT_USAGE)
+    return look, opts
+
+
+def order_options(args):
+    """The options --refine, --makeup and --sex add to a new head (an empty dict without them)."""
+    o = {}
+    sex = (getattr(args, "sex", None) or "auto").strip().lower()   # 1.8.0: auto sends nothing (the request is the one it always was)
+    if sex not in ("auto", "female", "male"):
+        raise FNError("--sex is auto (read from the photos), female or male.", code="invalid_request", exit_code=EXIT_USAGE)
+    if sex != "auto":
+        if getattr(args, "scan", False):
+            raise FNError("--sex applies to heads made from photos; a scan takes its neck and shoulders from the photos. Leave --sex out.",
+                          code="field_not_applicable", exit_code=EXIT_USAGE)
+        o["sex"] = sex
+    refine = getattr(args, "refine", None)
+    if refine is not None:
+        if not 0 <= refine <= REFINE_MAX:
+            raise FNError("--refine is a whole percent from 0 to {} (0: exactly as in the photos).".format(REFINE_MAX), code="invalid_request", exit_code=EXIT_USAGE)
+        o["refine"] = refine
+    look, mo = parse_makeup(getattr(args, "makeup", None), getattr(args, "makeup_option", None))
+    if look and look != "none":
+        o["makeup"] = look
+        if mo:
+            o["makeup_options"] = mo
+    if o and getattr(args, "scan", False) and "makeup" in o:
+        raise FNError("A scan cannot be ordered with a makeup look: make the scan, then add the look with download --makeup.",
+                      code="field_not_applicable", exit_code=EXIT_USAGE)
+    return o
+
+
+def main_photo_arg(args, photos, scan):
+    """1.8.0: --main PHOTO → that photo (one of the photos given); None without it."""
+    m = getattr(args, "main", None)
+    if not m:
+        return None
+    if scan:
+        raise FNError("--main applies to heads made from photos; a scan uses every photo alike. Leave --main out.",
+                      code="field_not_applicable", exit_code=EXIT_USAGE)
+    want = Path(m).expanduser()
+    for p in photos:
+        if p == want or p.resolve() == want.resolve() or (not want.parent.name and p.name == want.name):
+            return p
+    raise FNError("--main {} is not one of the photos given.".format(m), code="invalid_request", exit_code=EXIT_USAGE,
+                  hint="Name one of the photo files, e.g. --main {}".format(photos[0].name if photos else "front.jpg"))
+
+
 def looks_like_image(path):
     """True when the first bytes are those of a JPEG, PNG, WebP, or HEIC/HEIF/AVIF file; a web page saved as photo.jpg is not."""
     with open(str(path), "rb") as f:
         b = f.read(16)
     return b[:3] == b"\xff\xd8\xff" or b[:8] == b"\x89PNG\r\n\x1a\n" or (b[:4] == b"RIFF" and b[8:12] == b"WEBP") or b[4:8] == b"ftyp"
+
+
+# 1.5.0: the API takes photos up to 2048 px on the long side (4,194,304 pixels); a larger one is 415 photo_conversion_required.
+# The skill uploads a JPEG copy scaled to MAX_SIDE instead, made with a tool the computer has (standard library only here).
+MAX_SIDE = 2048
+
+
+def image_size(path):
+    """(width, height) of a JPEG, PNG or WebP from its header, or None (HEIC/AVIF, or a header this cannot read)."""
+    try:
+        with open(str(path), "rb") as f:
+            head = f.read(32)
+            if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+                return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+            if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                kind, d = head[12:16], head[20:32]
+                if kind == b"VP8X":
+                    return int.from_bytes(d[4:7], "little") + 1, int.from_bytes(d[7:10], "little") + 1
+                if kind == b"VP8L" and d[0] == 0x2f:
+                    bits = int.from_bytes(d[1:5], "little")
+                    return (bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1
+                if kind == b"VP8 ":
+                    return int.from_bytes(d[6:8], "little") & 0x3fff, int.from_bytes(d[8:10], "little") & 0x3fff
+                return None
+            if head[:2] != b"\xff\xd8":
+                return None
+            f.seek(2)
+            while True:
+                b = f.read(1)
+                while b and b != b"\xff":
+                    b = f.read(1)
+                while b == b"\xff":
+                    b = f.read(1)
+                if not b:
+                    return None
+                m = b[0]
+                if m in (0xd8, 0x01) or 0xd0 <= m <= 0xd7:
+                    continue
+                n = int.from_bytes(f.read(2), "big")
+                if 0xc0 <= m <= 0xcf and m not in (0xc4, 0xc8, 0xcc):
+                    seg = f.read(5)
+                    return int.from_bytes(seg[3:5], "big"), int.from_bytes(seg[1:3], "big")
+                if n < 2:
+                    return None
+                f.seek(n - 2, 1)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def downscale_commands(src, dst):
+    """The commands that can write `src` as a JPEG at most MAX_SIDE px on the long side, best first, among the tools found."""
+    s, d, cmds = str(src), str(dst), []
+    if sys.platform == "darwin" and shutil.which("sips"):
+        cmds.append(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "92", "-Z", str(MAX_SIDE), s, "--out", d])
+    fit = "{0}x{0}>".format(MAX_SIDE)
+    if shutil.which("magick"):
+        cmds.append(["magick", s, "-auto-orient", "-resize", fit, "-quality", "92", d])
+    if os.name != "nt" and shutil.which("convert"):   # on Windows, convert.exe is the disk tool
+        cmds.append(["convert", s, "-auto-orient", "-resize", fit, "-quality", "92", d])
+    if shutil.which("ffmpeg"):
+        cmds.append(["ffmpeg", "-y", "-loglevel", "error", "-i", s, "-frames:v", "1", "-q:v", "2", "-vf",
+                     "scale=w='min({0},iw)':h='min({0},ih)':force_original_aspect_ratio=decrease".format(MAX_SIDE), d])
+    return cmds
+
+
+def downscaled_copy(src, tmpdir):
+    """A JPEG copy of `src` at most MAX_SIDE px on the long side in `tmpdir`, or None when no tool on this computer can make one."""
+    dst = Path(tmpdir) / (safe_name(Path(src).stem)[:80] + "-2048.jpg")
+    for cmd in downscale_commands(src, dst):
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        size = image_size(dst) if r.returncode == 0 and dst.is_file() else None
+        if size and max(size) <= MAX_SIDE:
+            return dst
+    return None
+
+
+def conversion_error(p, size=None):
+    what = " ({} x {} px)".format(*size) if size else ""
+    return FNError("{}{} is larger than the API takes, and no image tool on this computer could scale it down.".format(p.name, what),
+                   code="photo_conversion_required", exit_code=EXIT_USAGE,
+                   hint="Export it as a JPEG at no more than {} px on the long side and use that file (or install ImageMagick or ffmpeg, "
+                        "and the skill does it). Nothing was uploaded or charged.".format(MAX_SIDE))
+
+
+def upload_photo(api, out, p, tmpdir):
+    """POST /v1/photos with `p`, or with a JPEG copy at MAX_SIDE px when `p` is larger (before the upload when its header says
+    so; after a 415 photo_conversion_required otherwise, for HEIC and AVIF), with a one-line notice."""
+    size = image_size(p)
+    send, converted = p, False
+    if size and max(size) > MAX_SIDE:
+        send = downscaled_copy(p, tmpdir)
+        if not send:
+            raise conversion_error(p, size)
+        converted = True
+        out.say("  {} is {} x {} px: uploading a JPEG copy at {} px on the long side.".format(p.name, size[0], size[1], MAX_SIDE))
+    while True:
+        q = urllib.parse.urlencode({"filename": p.name[:120]})
+        ctype = "image/jpeg" if converted else IMAGE_TYPES[p.suffix.lower()]
+        try:
+            _, ph, _ = api.call("POST", "/v1/photos?" + q, raw=send.read_bytes(), content_type=ctype, timeout=180)
+            return ph
+        except FNError as e:
+            if e.code != "photo_conversion_required" or converted:
+                raise
+            send = downscaled_copy(p, tmpdir)
+            if not send:
+                raise conversion_error(p, size)
+            converted = True
+            out.say("  {}: the API asked for a smaller copy; uploading a JPEG at {} px on the long side.".format(p.name, MAX_SIDE))
 
 
 def looks_like_video(path):
@@ -794,7 +1067,7 @@ def parse_focal(s):
 
 def scan_options(args, video):
     """The options of a scan for POST /v1/heads, or None for a head that is not a scan. A video always makes a scan.
-    groom and hair_preview are never sent: a scan makes neither."""
+    groom is never sent: a scan makes none."""
     given = [flag for flag, v in (("--focal-length", args.focal_length), ("--texture", args.texture), ("--no-cleanup", args.no_cleanup)) if v]
     if not (args.scan or video):
         if given:
@@ -956,20 +1229,49 @@ def upload_video(api, out, video):
     return slot["id"]
 
 
-def create_head(api, out, photos, name, public_figure=False, scan=None, video=None):
+TURNED_MIN, FRONTAL_MAX = 25, 20   # 1.8.0: degrees; the same limits as the server's automatic main-photo pick
+
+
+def main_photo_note(photos, poses):
+    """1.8.0: when the first photo is turned (25 degrees or more) and another is frontal (20 or less), the note to print
+    (the server then uses the most frontal photo as the main one by itself); None otherwise or when angles are unknown."""
+    if not poses or not isinstance(poses[0], dict) or poses[0].get("yaw") is None or abs(poses[0]["yaw"]) < TURNED_MIN:
+        return None
+    front = sorted((abs(p["yaw"]), i) for i, p in enumerate(poses) if i and isinstance(p, dict) and p.get("yaw") is not None and abs(p["yaw"]) <= FRONTAL_MAX)
+    if not front:
+        return None
+    best = photos[front[0][1]].name
+    return ("The first photo ({}) is turned {} degrees. FaceNinja will use the front photo {} as the main photo. To choose it "
+            "yourself, put a front photo first or pass --main PHOTO.".format(photos[0].name, abs(int(round(poses[0]["yaw"]))), best))
+
+
+def create_head(api, out, photos, name, public_figure=False, scan=None, video=None, options=None, main=None):
     try:
         ids = [upload_video(api, out, video)] if video else []
     except FNError as e:
         e.hint = e.hint or scan_hint(e.code, api.base, video=True)
         raise
-    for p in photos:
-        q = urllib.parse.urlencode({"filename": p.name[:120]})
-        _, ph, _ = api.call("POST", "/v1/photos?" + q, raw=p.read_bytes(), content_type=IMAGE_TYPES[p.suffix.lower()], timeout=180)
-        ids.append(ph["id"])
-        out.say("  uploaded {} -> {}".format(p.name, ph["id"]))
+    tmpdir = tempfile.mkdtemp(prefix="faceninja-photos-")
+    poses = []
+    try:
+        for p in photos:
+            ph = upload_photo(api, out, p, tmpdir)
+            ids.append(ph["id"])
+            poses.append(ph.get("pose"))   # 1.8.0: the turn the server measured (absent on older servers)
+            out.say("  uploaded {} -> {}".format(p.name, ph["id"]))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
     body = {"photo_ids": ids, "attestation": ATTESTATION}   # the user confirmed it for this computer (require_attestation)
+    if main is not None and not video:   # 1.8.0: --main
+        body["main_photo_id"] = ids[photos.index(main)]
+    elif not scan and not video and len(photos) > 1:
+        note = main_photo_note(photos, poses)
+        if note:
+            out.note(note)
     if scan:
-        body["options"] = scan
+        body["options"] = dict(scan)
+    if options:
+        body.setdefault("options", {}).update(options)
     if public_figure:
         body["public_figure"] = True
     if name:
@@ -980,27 +1282,66 @@ def create_head(api, out, photos, name, public_figure=False, scan=None, video=No
         e.hint = e.hint or (scan_hint(e.code, api.base, video=bool(video)) if scan else None)
         if e.code == "insufficient_credits":
             e.exit_code = EXIT_CREDITS
-            e.hint = "Buy heads at {}/factory#/billing".format(api.base)
+            e.hint = "Buy credits at {}/factory#/billing".format(api.base)
         elif e.code == "terms_not_accepted":
             e.exit_code = EXIT_CONFIRM
-            e.hint = "The user accepts the terms once at {}/factory (one checkbox), then run this again.".format(api.base)
+            e.hint = "The user accepts the terms once at {}/factory (one checkbox), then run this again.".format(api.base) + (
+                " Terms: {}".format((e.data or {}).get("terms_url")) if (e.data or {}).get("terms_url") else "")
         elif e.code == "attestation_required":
             e.exit_code = EXIT_CONFIRM
         raise
     return head
 
 
+def _minutes_to(iso):
+    """Minutes from now until an ISO time (None when it cannot be read)."""
+    try:
+        t = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return (t - datetime.datetime.now(datetime.timezone.utc)).total_seconds() / 60
+
+
+def _local_clock(iso):
+    """An ISO time as the user's local clock time ("22:41")."""
+    try:
+        return datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone().strftime("%H:%M")
+    except (TypeError, ValueError):
+        return None
+
+
+def eta_text(h):
+    """'about 7 min left (ready around 22:41)' or a range when the estimate is wide; '' without one."""
+    left = _minutes_to(h.get("eta_at")) if h.get("eta_at") else None
+    if left is None:
+        q = h.get("queue") or {}
+        return "about {} min left".format(max(1, int(q["eta_s"]) // 60)) if q.get("eta_s") else ""
+    lo = _minutes_to(h.get("eta_low")) or left
+    hi = _minutes_to(h.get("eta_high")) or left
+    rough = ", rough estimate" if h.get("eta_confidence") == "low" else ""
+    if hi - lo > 4:
+        return "{}-{} min left (ready between {} and {}{})".format(max(1, round(lo)), max(1, round(hi)), _local_clock(h.get("eta_low")),
+                                                                   _local_clock(h.get("eta_high")), rough)
+    return "about {} min left (ready around {}{})".format(max(1, round(left)), _local_clock(h.get("eta_at")), rough)
+
+
 def head_line(h):
     q = h.get("queue") or {}
+    sd = h.get("stage_detail") or {}
     bits = [h.get("status")]
-    if h.get("stage"):
+    if sd.get("key") and h.get("status") in ("queued", "processing"):
+        bits.append("stage {}/{} {}".format(int(sd.get("index", 0)) + 1, sd.get("count", 7), sd["key"]))
+    elif h.get("stage"):
         bits.append(h["stage"])
     if h.get("progress") is not None and h.get("status") == "processing":
         bits.append("{}%".format(h["progress"]))
-    if h.get("status") == "queued" and q.get("position"):
-        bits.append("position {} in line".format(q["position"]))
-    if q.get("eta_s"):
-        bits.append("about {} min left".format(max(1, int(q["eta_s"]) // 60)))
+    position = h.get("queue_position") or q.get("position")
+    if h.get("status") == "queued" and position:
+        bits.append("position {} in line".format(position))
+    if h.get("status") in ("queued", "processing"):
+        bits.append(eta_text(h))
+    if h.get("status") == "processing" and h.get("viewer_ready_at"):   # 1.8.1: the 3D preview can be fetched; the files follow with completed
+        bits.append("3D preview ready, files follow")
     if h.get("message"):
         bits.append(h["message"])
     return ", ".join(str(b) for b in bits if b)
@@ -1026,8 +1367,23 @@ def wait_head(api, out, head_id, max_wait=0):
                           code="licence_review_required", exit_code=EXIT_PENDING,
                           hint="Open {}/factory#/heads/{} to see what it needs. Running this command again does not change it. Never assert permission on the user's behalf.".format(api.base, head_id),
                           data={"head": h})
+        if h.get("status") == "awaiting_confirmation":
+            raise likeness_confirmation_needed(api.base, h)
         if h.get("status") in FINAL:
             return h
+
+
+def likeness_confirmation_needed(base, h):
+    """The head is paused: the check could not rule out a public figure and is not sure enough to refuse. Only the user answers."""
+    c = h.get("confirmation") or {}
+    st = c.get("statement") or {}
+    return FNError(
+        "Head {} is paused and not being built: {} It is held on the balance, not charged. Show the user this statement and ask them; do not answer for them: \"{}\" "
+        "(version {}; they have until {}).".format(h.get("id"), c.get("reason") or "the automatic check wants a confirmation.", st.get("text"), st.get("version"), c.get("expires_at")),
+        code="likeness_confirmation_required", exit_code=EXIT_LIKENESS,
+        hint="Only after the user says yes, run: python faceninja.py confirm {id} --confirmed-by-user --wait   (if they say no: --decline; its credits go back to the balance). "
+             "Running this command again does not change anything. Never confirm on the user's behalf.".format(id=h.get("id")),
+        data={"id": h.get("id"), "head": h, "confirmation": c})
 
 
 def scan_hint(code, base, video=False):
@@ -1073,6 +1429,32 @@ def capture_lines(scan, base):
     return lines
 
 
+def version_lines(h):
+    """1.7.0: a head FaceNinja rebuilt (versions 2, 3 ...): which one is current, what changed, how to get an earlier one."""
+    vs = [v for v in (h.get("versions") or []) if isinstance(v, dict)]
+    if len(vs) < 2:
+        return []
+    lines = ["Versions (the files are the current one's; an earlier one: download {} --version N):".format(h.get("id"))]
+    for v in vs:
+        lines.append("  v{}{}{}{}".format(v.get("version"), " (current)" if v.get("current") else "", " NEW" if v.get("new") else "",
+                                          ": " + v["note"] if v.get("note") else ""))
+    return lines
+
+
+def look_lines(h):
+    """1.7.0: the makeup look ordered with the head, and the look made for it later (one a head, free during the beta)."""
+    o = h.get("options") or {}
+    lines = ["Makeup: {} (ordered with the head)".format(o["makeup"])] if o.get("makeup") else []
+    ml = h.get("makeup_looks") if isinstance(h.get("makeup_looks"), dict) else None
+    if ml is not None:
+        made = [m for m in (ml.get("made") or []) if isinstance(m, dict)]
+        if made:
+            lines.append("Look made for it: " + ", ".join("{} ({})".format(m.get("look"), m.get("status")) for m in made))
+        elif ml.get("limit"):
+            lines.append("A makeup look can be added: download {} --makeup LOOK (free during the beta, {} a head)".format(h.get("id"), ml["limit"]))
+    return lines
+
+
 def head_failure(h, base):
     err = h.get("error") or {}
     code = err.get("code") or h.get("status")
@@ -1084,16 +1466,19 @@ def head_failure(h, base):
         "unreadable_photo": "Re-save the photo as JPEG or PNG.",
         "greyscale_photo": "A photo is black and white or sepia: send colour photos, without a filter.",
         "blurry_photo": "A photo is heavily blurred: send a sharp one.",
+        "duplicate_photos": "The same photo was sent twice: send a different photo for each view.",
         "face_too_small": "The face in a photo is too small: send the original, full-size photo.",
         "content_rejected": "The photo was refused by the content check (people under 18, nudity, or not a real photo).",
         "public_figure": "FaceNinja does not make heads of public figures. Use photos of yourself, or of an adult who agreed.",
         "likeness_unverified": "The automatic check could not clear these photos. Try other photos of the same person: recent, sharp, one face clearly visible.",
+        "likeness_declined": "The confirmation was declined, so the head was not built; it went back to the balance.",
+        "confirmation_expired": "Nobody confirmed within 48 hours, so the head was not built; it went back to the balance. Make it again and answer the confirmation in time.",
     }.get(code) or (scan is not None and (scan_hint(code, base, video=scan.get("source") == "video" or bool(scan.get("video")))
                                           or "How to shoot a scan: {}{}".format(base, SCAN_TIPS))) or "See the photo guide: {}/guidelines".format(base)
     held = (h.get("credits") or {}).get("state")
     said = (err.get("message") or "").lower()
     msg = "Head {} {}: {}{}".format(h.get("id"), h.get("status"), err.get("message") or code,
-                                   " The head went back to your balance." if held == "released"
+                                   " Its credits went back to your balance." if held == "released"
                                    and not any(w in said for w in ("returned", "back to your balance", "not charged", "nothing was charged", "refunded")) else "")
     return FNError(msg, code=code, hint=hint, exit_code=EXIT_FAILED, data=dict({"head": h}, **({"scan": scan} if scan is not None else {})))
 
@@ -1125,11 +1510,12 @@ def file_link(api, out, head_id, body):
         time.sleep(min(60, max(5, _int(headers.get("Retry-After"), 15))))
 
 
-def download_files(api, out, head_id, formats, out_dir, arkit=None):
+def download_files(api, out, head_id, formats, out_dir, arkit=None, extra=None):
+    """extra: more fields for every file request (1.7.0: `version`, or `makeup` with `makeup_options`)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     saved, skipped = [], []
     for fmt in formats:
-        body = {"format": fmt}
+        body = dict({"format": fmt}, **(extra or {}))
         if arkit is not None and fmt in ("glb", "fbx"):
             body["arkit"] = arkit
         try:
@@ -1137,6 +1523,20 @@ def download_files(api, out, head_id, formats, out_dir, arkit=None):
         except FNError as e:
             if e.code == "head_not_ready":
                 e.exit_code, e.hint = EXIT_PENDING, "Wait first: python faceninja.py status {} --wait".format(head_id)
+                raise
+            if e.code == "builders_busy":
+                # a new look is made only on spare build time; nothing was queued or charged
+                e.exit_code = EXIT_PENDING
+                e.hint = "All builders are busy with customer heads. Nothing was queued or charged: run the same command again in about {} minutes.".format(
+                    max(1, int(((e.data or {}).get("retry_after") or 180) // 60)))
+                e.data = dict(e.data or {}, id=head_id)
+                raise
+            if e.code == "makeup_limit":
+                made = [m for m in ((e.data or {}).get("looks") or []) if isinstance(m, dict) and m.get("look")]
+                again = " ".join(["--makeup " + made[0]["look"]] + ["--makeup-option {}={}".format(k, v) for k, v in (made[0].get("options") or {}).items()]) if made else ""
+                e.hint = ("This head already has its look ({}). Download that look again, free: download {} {}; or download the head as it is, without --makeup.".format(
+                    ", ".join(m["look"] for m in made), head_id, again) if made else "Download the head as it is, without --makeup.")
+                e.data = dict(e.data or {}, id=head_id)
                 raise
             if e.code in ("variant_not_available", "field_not_applicable", "variant_failed"):
                 out.say("  skipped {}: {}".format(fmt, e.message))
@@ -1168,8 +1568,9 @@ def quote(api, out, count):
     credits = int(a.get("credits") or 0)
     total = price * count
     bal = balance_heads(a, price)
-    out.say("Cost: {} ({}). Balance: {}.".format(heads_text(count), usd_short(head_usd * count), heads_text(bal)))
-    return {"heads": count, "total_usd": head_usd * count, "balance_heads": bal, "balance_after_heads": heads_of(credits - total, price),
+    out.say("Cost: {}, {}. Balance: {}.".format(credits_text(total, price), usd_short(head_usd * count), credits_text(credits, price)))
+    terms = a.get("terms") if isinstance(a.get("terms"), dict) else None
+    return {"terms_current": None if terms is None else terms.get("current") is not False, "terms": terms, "heads": count, "total_usd": round(head_usd * count, 2), "balance_heads": bal, "balance_after_heads": heads_of(credits - total, price),
             "credits_per_head": price, "total_credits": total, "balance": credits, "balance_after": credits - total, "sufficient": credits >= total}
 
 
@@ -1186,6 +1587,10 @@ def cmd_make(args, out):
                           hint="How to shoot a scan: {}{}".format(args.base, SCAN_TIPS))
     photos, video = check_make_files(args.photos, args.scan, args.base)
     scan = scan_options(args, video)
+    extra_opts = order_options(args)   # 1.7.0: --refine, --makeup (checked before anything is uploaded)
+    main = main_photo_arg(args, photos, scan or video)   # 1.8.0: --main
+    if len(photos) > USED_PHOTOS and not scan:
+        out.note("{} photos given: up to {} are used (the ones that show the face from the most directions, the sharpest first).".format(len(photos), USED_PHOTOS))
     if video and not args.scan:
         out.note("{} is a video: making a scan (beta) from it, as with --scan.".format(video.name))
     formats = parse_formats(args.formats)
@@ -1213,18 +1618,25 @@ def cmd_make(args, out):
         q = quote(api, out, 1)
         if args.dry_run:
             extra = {"scan_options": scan, "video": str(video) if video else None} if scan else {}
+            if extra_opts:
+                extra["options"] = extra_opts
             return out.result(dict(ok=True, dry_run=True, quote=q, photos=[str(p) for p in photos], name=name, formats=formats, **extra),
                               "Dry run: nothing uploaded or spent." + ("" if q["sufficient"] else
-                              "\nThe balance is too low: a real run would stop with exit 5. Buy heads at {}/factory#/billing".format(args.base)))
+                              "\nThe balance is too low: a real run would stop with exit 5. Buy credits at {}/factory#/billing".format(args.base))
+                              + ("" if q["terms_current"] is not False else "\nThe terms are not accepted: a real run would stop with exit 3." + terms_line({"terms": q["terms"]})))
         if not q["sufficient"]:
-            raise FNError("Not enough heads: a head costs 1 head, the balance is {}.".format(heads_text(q["balance_heads"])),
-                          code="insufficient_credits", exit_code=EXIT_CREDITS, hint="Buy heads at {}/factory#/billing".format(args.base))
+            raise FNError("Not enough credits: a head costs {}, the balance is {}.".format(
+                credits_text(q["credits_per_head"], q["credits_per_head"]), credits_text(q["balance"], q["credits_per_head"])),
+                          code="insufficient_credits", exit_code=EXIT_CREDITS, hint="Buy credits at {}/factory#/billing".format(args.base))
+        problem = terms_problem({"terms": q["terms"]}, args.base)
+        if problem:
+            raise problem
         require_attestation(api, out)
-        head = create_head(api, out, photos, name, args.public_figure, scan, video)
+        head = create_head(api, out, photos, name, args.public_figure, scan, video, extra_opts, main=main)
         state["heads"][fp] = dict({"id": head["id"], "name": name, "photos": [str(p) for p in files], "created_at": head.get("created_at")},
                                   **({"scan": True} if scan else {}))
         save_state(out_dir, state)
-        out.say("Created head {} ({}). {} held from your balance.".format(head["id"], head_line(head), heads_text(1)))
+        out.say("Created head {} ({}). {} held from your balance.".format(head["id"], head_line(head), credits_text(q["credits_per_head"], q["credits_per_head"])))
     result = {"ok": True, "id": head["id"], "name": name, "status": head.get("status"), "quote": q, "out": str(out_dir)}
     if not args.wait:
         if head.get("scan") is not None:
@@ -1260,7 +1672,7 @@ def cmd_status(args, out):
     else:
         _, h, _ = api.call("GET", "/v1/heads/{}".format(args.id))
     files = [f.get("format") + ("+arkit" if f.get("arkit") else "") for f in (h.get("files") or [])]
-    capture = capture_lines(h.get("scan"), args.base)
+    capture = capture_lines(h.get("scan"), args.base) + version_lines(h) + look_lines(h)
     out.result({"ok": True, "head": h},
                "{} {}: {}{}".format(h["id"], "(" + h["name"] + ")" if h.get("name") else "", head_line(h),
                                      "\nFiles: " + ", ".join(files) if files else "") +
@@ -1270,46 +1682,91 @@ def cmd_status(args, out):
         sys.exit(EXIT_FAILED)
 
 
-def cmd_download(args, out):
+def cmd_confirm_likeness(args, out):
+    """The user's answer to a paused head. An agent shows the statement, asks, and only after the user says yes passes --confirmed-by-user."""
     api = api_for(args, out)
-    saved, skipped = download_files(api, out, args.id, parse_formats(args.formats), Path(args.out).expanduser().resolve(), args.arkit)
-    out.result({"ok": True, "id": args.id, "files": saved, "skipped": skipped},
+    _, h, _ = api.call("GET", "/v1/heads/{}".format(args.id))
+    c = h.get("confirmation") or {}
+    st = c.get("statement") or {}
+    if h.get("status") != "awaiting_confirmation":
+        if c.get("status") == "confirmed" and not args.decline:
+            out.say("Already confirmed (statement {}); the head is {}.".format(c.get("statement_version"), h.get("status")))
+        elif h.get("status") == "failed" and (h.get("error") or {}).get("code") == "likeness_declined":
+            return out.result({"ok": True, "head": h}, "Head {} was declined and went back to your balance.".format(h["id"]))
+        else:
+            raise FNError("Head {} is {} and is not waiting for a confirmation.".format(h.get("id"), h.get("status")), code="not_awaiting_confirmation",
+                          exit_code=EXIT_ERROR, data={"head": h})
+    else:
+        confirmed = not args.decline
+        if confirmed and not args.confirmed_by_user:
+            # a person at a terminal answers themselves; an agent never reaches this branch with yes
+            if out.json or not (sys.stdin and sys.stdin.isatty()):
+                raise likeness_confirmation_needed(api.base, h)
+            print("\n{}\n\n{}\n".format(c.get("reason") or "", st.get("text")), file=sys.stderr)
+            try:
+                confirmed = input("Type yes to confirm (anything else declines): ").strip().lower() in ("yes", "y")
+            except EOFError:
+                raise likeness_confirmation_needed(api.base, h)
+        _, h, _ = api.call("POST", "/v1/heads/{}/confirm-likeness".format(args.id),
+                           body={"confirmed": bool(confirmed), "statement_version": st.get("version")})
+        out.say("Confirmed: the head is built." if confirmed else "Declined: its credits went back to your balance.")
+        if not confirmed:
+            return out.result({"ok": True, "head": h}, "Head {} declined; it went back to your balance.".format(h["id"]))
+    if not args.wait:
+        return out.result({"ok": True, "head": h, "next": "python faceninja.py status {} --wait".format(h["id"])},
+                          "Head {} is {}. Follow it: python faceninja.py status {} --wait".format(h["id"], h.get("status"), h["id"]))
+    out_dir = Path(args.out).expanduser().resolve()
+    if h.get("status") not in FINAL:
+        out.say("Waiting for {} (usually 10 to 20 minutes)...".format(h["id"]))
+        h = wait_head(api, out, h["id"], args.max_wait)
+    if h.get("status") != "completed":
+        raise head_failure(h, args.base)
+    saved, skipped = download_files(api, out, h["id"], parse_formats(args.formats), out_dir, args.arkit)
+    out.result({"ok": True, "id": h["id"], "status": "completed", "files": saved, "skipped": skipped, "out": str(out_dir)},
+               "Done: head {} saved to {}".format(h["id"], out_dir))
+
+
+def cmd_download(args, out):
+    look, mo = parse_makeup(args.makeup, args.makeup_option)
+    extra = {}
+    if args.version is not None:
+        if args.version < 1:
+            raise FNError("--version is a version number of the head (1 = the first).", code="invalid_request", exit_code=EXIT_USAGE)
+        if look:
+            raise FNError("--version and --makeup do not go together: looks are made from the head's current version.", code="invalid_request", exit_code=EXIT_USAGE)
+        extra["version"] = args.version
+    if look:
+        extra["makeup"] = look
+        if mo:
+            extra["makeup_options"] = mo
+    api = api_for(args, out)
+    if look and look != "none":
+        out.say("Makeup look {} on head {} (free during the beta; one look a head; made when a builder is free, usually within minutes) ...".format(look, args.id))
+    saved, skipped = download_files(api, out, args.id, parse_formats(args.formats), Path(args.out).expanduser().resolve(), args.arkit, extra)
+    if (look or "version" in extra) and not saved and skipped:
+        # nothing of the look (or the version) could be had: say why instead of a quiet "0 files"
+        raise FNError(skipped[0]["reason"], code="variant_not_available", data={"id": args.id, "skipped": skipped},
+                      hint="Download the head as it is (without --makeup / --version); `status {}` shows what it has.".format(args.id))
+    out.result(dict({"ok": True, "id": args.id, "files": saved, "skipped": skipped}, **extra),
                "Saved {} file(s) to {}".format(len(saved), Path(args.out).expanduser().resolve()))
 
 
 def cmd_samples(args, out):
-    """The free sample heads (nothing is taken from the balance): list them (no sign-in needed), or download one (or all) with --download ID|all."""
-    api = api_for(args, out, need_key=bool(args.download))
+    """The free sample heads (nothing is taken from the balance): list them (no sign-in needed). They download on the
+    website only: neither the API nor this skill downloads them, so --download names the samples page instead."""
+    web = "{}/samples".format(args.base.rstrip("/"))
+    if args.download:
+        raise FNError("Free sample heads download from the website only, not through the API or this skill.", code="samples_web_only",
+                      exit_code=EXIT_USAGE, hint="Ask the user to open {} in a browser and sign in (free) to download them.".format(web))
+    api = api_for(args, out, need_key=False)
     _, page, _ = api.call("GET", "/v1/samples", auth=bool(api.key))
     rows = page.get("data") or []
     lic = page.get("license") or {}
-    limits = page.get("limits") or {}
-    if not args.download:
-        lines = ["{}  {:<6} {}".format(s["id"], s.get("code") or "", s.get("label") or "") for s in rows]
-        left = ("{} of {} sample files left today.".format(limits.get("remaining_today"), limits.get("files_per_day")) if api.key
-                else "Downloading them needs an account: python faceninja.py login")
-        res = {"ok": True, "samples": rows, "license": lic, "limits": limits}
-        if not api.key:
-            res["signed_in"] = False
-        return out.result(res, ("\n".join(lines) if lines else "No samples yet.") + "\nFree, nothing is taken from your balance. {} Licence: {}".format(left, lic.get("url")))
-    wanted = rows if args.download == "all" else [s for s in rows if s["id"] == args.download or s.get("code") == args.download]
-    if not wanted:
-        raise FNError("No sample {}.".format(args.download), code="not_found", exit_code=EXIT_USAGE, hint="List them: python faceninja.py samples")
-    kinds = parse_formats(args.formats)
-    saved = []
-    for s in wanted:
-        dest_dir = Path(args.out).expanduser().resolve() / safe_name(s.get("code") or s["id"])
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        for f in s.get("files") or []:
-            if f["kind"] not in kinds:
-                continue
-            _, link, _ = api.call("GET", "/v1/samples/{}/files/{}".format(urllib.parse.quote(s["id"]), f["kind"]))
-            dest = dest_dir / safe_name(link.get("filename") or f.get("filename") or f["kind"])
-            n, sha = api.download(link["url"], dest, link.get("bytes"), link.get("sha256"))
-            out.say("  saved {} ({:.1f} MB)".format(dest, n / 1e6))
-            saved.append({"sample": s["id"], "format": f["kind"], "path": str(dest), "bytes": n, "sha256": sha})
-    out.result({"ok": True, "files": saved, "license": lic},
-               "Saved {} sample file(s) to {}. Free, nothing is taken from your balance. Licence: {}".format(len(saved), Path(args.out).expanduser().resolve(), lic.get("url")))
+    url = (page.get("download") or {}).get("url") or web
+    lines = ["{}  {:<6} {}".format(s["id"], s.get("code") or "", s.get("label") or "") for s in rows]
+    return out.result({"ok": True, "samples": rows, "license": lic, "download_url": url, "web_only": True},
+                      ("\n".join(lines) if lines else "No samples yet.") + "\nFree, nothing is taken from your balance. They download on the "
+                      "website only: open {} in a browser and sign in (free). Licence: {}".format(url, lic.get("url")))
 
 
 def cmd_list(args, out):
@@ -1353,6 +1810,7 @@ def videos_in(folder, per_person):
 
 
 def cmd_batch(args, out):
+    extra_opts = order_options(args)   # 1.7.0: --refine and --makeup apply to every head of the batch
     people = people_in(args.folder, args.per_person_subfolders)
     skipped = videos_in(args.folder, args.per_person_subfolders)
     if skipped:
@@ -1384,20 +1842,25 @@ def cmd_batch(args, out):
     q = quote(api, out, len(new))
     if args.dry_run:
         return out.result({"ok": True, "dry_run": True, "quote": q, "plan": plan}, "Dry run: nothing uploaded or spent." + ("" if q["sufficient"] else
-                          "\nThe balance is too low: a real run would stop with exit 5. Buy heads at {}/factory#/billing".format(args.base)))
+                          "\nThe balance is too low: a real run would stop with exit 5. Buy credits at {}/factory#/billing".format(args.base))
+                          + ("" if q["terms_current"] is not False or not new else "\nThe terms are not accepted: a real run would stop with exit 3." + terms_line({"terms": q["terms"]})))
     if len(new) > confirm_above(args.base) and not args.yes:
-        raise FNError("This batch creates {} for {}. Ask the user to confirm, then run again with --yes.".format(
-            heads_text(len(new)), usd_short(q["total_usd"])), code="confirmation_required", exit_code=EXIT_CONFIRM,
+        raise FNError("This batch creates {} for {}: more than {}. Ask the user to confirm, then run again with --yes.".format(
+            heads_text(len(new)), usd_short(q["total_usd"]), credits_text(confirm_above(args.base) * q["credits_per_head"], q["credits_per_head"])),
+            code="confirmation_required", exit_code=EXIT_CONFIRM,
             data={"quote": q})
     if not q["sufficient"]:
-        raise FNError("Not enough heads for {}: {} needed, {} on your balance.".format(
-            heads_text(len(new)), heads_text(len(new)), heads_text(q["balance_heads"])),
-                      code="insufficient_credits", exit_code=EXIT_CREDITS, hint="Buy heads at {}/factory#/billing, or make fewer heads.".format(args.base))
+        raise FNError("Not enough credits for {}: {} needed, {} on your balance.".format(
+            heads_text(len(new)), credits_text(q["total_credits"], q["credits_per_head"]), credits_text(q["balance"], q["credits_per_head"])),
+                      code="insufficient_credits", exit_code=EXIT_CREDITS, hint="Buy credits at {}/factory#/billing, or make fewer heads.".format(args.base))
     if new:
+        problem = terms_problem({"terms": q["terms"]}, args.base)
+        if problem:
+            raise problem
         require_attestation(api, out)
     for p in new:
         out.say("Creating {}...".format(p["name"]))
-        h = create_head(api, out, [Path(x) for x in p["photos"]], p["name"])
+        h = create_head(api, out, [Path(x) for x in p["photos"]], p["name"], options=extra_opts)
         p["id"] = h["id"]
         state["heads"][p["fp"]] = {"id": h["id"], "name": p["name"], "photos": p["photos"], "created_at": h.get("created_at")}
         save_state(out_dir, state)
@@ -1508,7 +1971,7 @@ TEST_MODE_TEXT = ("FaceNinja test mode ({}): no real payments, no real heads. Pa
 
 
 def note_test_mode(base, headers):
-    """The test environment (sandbox.faceninja.net) marks every answer with FaceNinja-Test-Mode: say so once per command."""
+    """The test environment marks every answer with FaceNinja-Test-Mode: say so once per command."""
     if headers is None or (headers.get("FaceNinja-Test-Mode") or "").lower() != "true":
         return
     out = Out.current
@@ -1995,7 +2458,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_login)
 
     sub.add_parser("whoami", parents=[common], help="who is signed in").set_defaults(fn=cmd_whoami)
-    sub.add_parser("balance", parents=[common], help="heads left and what a head costs").set_defaults(fn=cmd_balance)
+    sub.add_parser("balance", parents=[common], help="credits left (and the heads they make) and what a head costs").set_defaults(fn=cmd_balance)
 
     def head_opts(p):
         p.add_argument("--formats", default="glb,zip", help="what to download: glb,fbx,obj,stl,ply,zip (MetaHuman ZIP) or all (default glb,zip)")
@@ -2008,18 +2471,31 @@ def main(argv=None):
         a.add_argument("--arkit", dest="arkit", action="store_true", default=None, help="GLB/FBX with the 52 ARKit blendshapes (the default)")
         a.add_argument("--static", dest="arkit", action="store_false", help="GLB/FBX without blendshapes")
         p.add_argument("--dry-run", action="store_true", help="show the cost and balance, upload and spend nothing")
+        p.add_argument("--refine", type=int, metavar="0-30", help="a slightly slimmer, sharper face, in percent (default 0: exactly as in the photos)")
+        makeup_opts(p, "a makeup look for the skin, free: " + ", ".join(MAKEUP_LOOKS) + " (default none)")
+
+    def makeup_opts(p, look_help):
+        p.add_argument("--makeup", metavar="LOOK", help=look_help)
+        p.add_argument("--makeup-option", action="append", metavar="KEY=VALUE",
+                       help="tune the look (repeat): intensity=0-1, tone=keep|brighter|warmer|cooler|sun_kissed, tone_amount=0-1, "
+                            "coverage=sheer|medium|full, lip_color=#rrggbb, blush_color=#rrggbb")
 
     make_help = "make heads from your photos, or a scan (beta) from several photos"
+    make_help = "make heads from your photos"
     make_scan = "reconstruction from 2 to {} photos of one session. "
     focal_help = "with --scan: auto (default), or the lens's 35 mm-equivalent focal length in mm for every photo"
     s = sub.add_parser("make", parents=[common], help=make_help,
-                       description="Make heads from your photos: 1 to {} photos of the same person make one head. With --scan (beta): 3D "
+                       description="Make heads from your photos: 1 to {} photos of the same person make one head (up to 8 are used; put the "
+                                   "front photo first and keep the same neutral expression). With --scan (beta): 3D "
                                    "{}How to shoot a scan: https://faceninja.net{}".format(MAX_PHOTOS, make_scan.format(MAX_PHOTOS), SCAN_TIPS))
     s.add_argument("--public-figure", action="store_true", help=argparse.SUPPRESS)   # kept for old scripts: FaceNinja refuses such a head
     s.add_argument("photos", nargs="*", metavar="PHOTO", help="photos of one person (JPEG, PNG, WebP, HEIC, AVIF); with --scan " + SCAN_WHAT)
     s.add_argument("--name", help="a name for the head (default: the first photo's file name)")
     s.add_argument("--new", action="store_true", help="make a new head even if these photos already made one in --out")
     s.add_argument("--scan", action="store_true", help="a scan (beta): 3D reconstruction from " + SCAN_WHAT)
+    s.add_argument("--main", metavar="PHOTO", help="the photo the head starts from (one of the photos; default: the first, or a front photo when the first is turned)")
+    s.add_argument("--sex", type=str.lower, choices=("auto", "female", "male"), default="auto",
+                   help="the person's sex, for the neck, shoulders and groom recipe: auto (default: read from the photos), female or male")
     s.add_argument("--focal-length", metavar="auto|MM", help=focal_help)
     s.add_argument("--texture", type=str.lower, choices=("pbr", "raw"), help="with --scan: pbr (default; evenly lit skin with PBR maps) or raw (the skin as the photos show it)")
     s.add_argument("--no-cleanup", action="store_true", help="with --scan and the pbr texture: keep hair and marks on the skin as they are")
@@ -2032,6 +2508,21 @@ def main(argv=None):
     s.add_argument("--max-wait", type=int, default=0, help="stop waiting after this many seconds (exit 75)")
     s.set_defaults(fn=cmd_status)
 
+    s = sub.add_parser("confirm", parents=[common], help="answer the confirmation of a paused head (exit 76): the user confirms the statement, or declines")
+    s.add_argument("id")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--confirmed-by-user", action="store_true",
+                   help="the user read the statement just now and said yes (an agent passes this only after asking the user; never on its own)")
+    g.add_argument("--decline", action="store_true", help="the user said no: the head is not built and goes back to the balance")
+    s.add_argument("--wait", action="store_true", help="after confirming, wait for the head and download its files")
+    s.add_argument("--max-wait", type=int, default=0, help="stop waiting after this many seconds (exit 75)")
+    s.add_argument("--formats", default="glb,zip")
+    s.add_argument("--out", default="faceninja-out")
+    a = s.add_mutually_exclusive_group()
+    a.add_argument("--arkit", dest="arkit", action="store_true", default=None)
+    a.add_argument("--static", dest="arkit", action="store_false")
+    s.set_defaults(fn=cmd_confirm_likeness)
+
     s = sub.add_parser("download", parents=[common], help="download a finished head's files")
     s.add_argument("id")
     s.add_argument("--formats", default="glb,zip")
@@ -2039,6 +2530,8 @@ def main(argv=None):
     a = s.add_mutually_exclusive_group()
     a.add_argument("--arkit", dest="arkit", action="store_true", default=None)
     a.add_argument("--static", dest="arkit", action="store_false")
+    s.add_argument("--version", type=int, metavar="N", help="an earlier version of the head (see status); default: the current one")
+    makeup_opts(s, "the files with a makeup look (free during the beta, one look a head; none: a head ordered with a look, without it)")
     s.set_defaults(fn=cmd_download)
 
     batch_desc = ("One head per photo in a folder, or per subfolder with --per-person-subfolders. Photos only: a scan is made "
@@ -2047,14 +2540,15 @@ def main(argv=None):
                        description=batch_desc)
     s.add_argument("folder")
     s.add_argument("--per-person-subfolders", action="store_true", help="each subfolder holds 1-15 photos of one person")
-    s.add_argument("--yes", action="store_true", help="the user confirmed the cost (needed above {} heads)".format(BATCH_CONFIRM_ABOVE))
+    s.add_argument("--yes", action="store_true", help="the user confirmed the cost (needed above {})".format(credits_text(BATCH_CONFIRM_ABOVE * HEAD_CREDITS)))
     head_opts(s)
     s.set_defaults(fn=cmd_batch)
 
-    s = sub.add_parser("samples", parents=[common], help="the free sample heads: list them, or --download ID|all (free)")
-    s.add_argument("--download", metavar="ID", help="a sample id or code, or all")
-    s.add_argument("--formats", default="glb,fbx,zip")
-    s.add_argument("--out", default="faceninja-samples")
+    s = sub.add_parser("samples", parents=[common], help="list the free sample heads (they download on the website only)")
+    # kept for old instructions: --download answers samples_web_only with the samples page (they download on the website only)
+    s.add_argument("--download", metavar="ID", help=argparse.SUPPRESS)
+    s.add_argument("--formats", help=argparse.SUPPRESS)
+    s.add_argument("--out", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_samples)
 
     s = sub.add_parser("list", parents=[common], help="your heads, newest first")
@@ -2122,7 +2616,9 @@ def main(argv=None):
                 err["request_id"] = e.request_id
             if (e.data or {}).get("retry_after"):
                 err["retry_after_s"] = e.data["retry_after"]
-            extra = {k: v for k, v in (e.data or {}).items() if k != "retry_after"}
+            if (e.data or {}).get("kind"):   # photo_not_accepted: not_original, no_single_face or blank
+                err["kind"] = e.data["kind"]
+            extra = {k: v for k, v in (e.data or {}).items() if k not in ("retry_after", "kind")}
             extra.update(out.extra)
             print(json.dumps(dict({"ok": False, "error": err}, **extra), indent=2, default=str), flush=True)
         else:

@@ -9,7 +9,7 @@ run a shell command) to make MetaHuman heads with [FaceNinja](https://faceninja.
 | `SKILL.md` | The instructions the agent reads (open Agent Skills format). |
 | `scripts/faceninja.py` | The command-line client. Python 3.9+, standard library only; works on its own too. |
 | `reference/api.md` | Short API notes the agent reads when it needs more than the script. |
-| `LICENSE` | MIT. The skill and script are free to use, change and share; making heads needs a FaceNinja account and heads on its balance. |
+| `LICENSE` | MIT. The skill and script are free to use, change and share; making heads needs a FaceNinja account and credits on its balance. |
 
 ## Install
 
@@ -52,6 +52,9 @@ python3 scripts/faceninja.py balance
 python3 scripts/faceninja.py make me.jpg me-side.jpg --name Me --formats glb,fbx,zip
 python3 scripts/faceninja.py make --scan front.jpg left.jpg right.jpg --name Me   # a scan (beta): 2 to 15 photos of one session
 python3 scripts/faceninja.py batch ./cast --per-person-subfolders --dry-run
+python3 scripts/faceninja.py make me.jpg --name Me --refine 10 --makeup natural   # a slightly sharper face, a light look
+python3 scripts/faceninja.py download hd_... --makeup glass --formats glb   # one look on a finished head, free during the beta
+python3 scripts/faceninja.py download hd_... --version 1   # an earlier version of a head FaceNinja rebuilt
 ```
 
 ## Updates
@@ -65,9 +68,10 @@ agents (limits, recommended formats, maintenance windows).
 
 ## Money and safety
 
-- A head costs one head from your balance (USD 15). A failed head goes back to your balance; downloads are free. The
-  skill tells you the cost ("1 head ($15)") and your balance ("4.25 heads") before it spends, and stops to ask before
-  any batch of more than 5 heads (`--yes`).
+- You pay in credits: 1 head = 100 credits, USD 9.99 per 100 credits in every pack. A head costs 100 credits (1 head)
+  from your balance. A failed head's credits go back to your balance; downloads are free. The skill tells you the cost
+  ("100 credits (1 head), USD 9.99") and your balance ("425 credits (4.25 heads)") before it spends, and stops to ask
+  before more than 500 credits (5 heads) at once (`--yes`). Credits are prepaid units for FaceNinja services only.
 - Signing in creates an API key named after the agent and computer ("Claude Code on my-laptop"). It is stored in
   `~/.config/faceninja/credentials.json` (`%APPDATA%\FaceNinja\credentials.json` on Windows) readable by you only, and
   is never printed. Revoke it in Factory → API keys or with `faceninja.py logout`.

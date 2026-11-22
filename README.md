@@ -10,9 +10,9 @@ What you get for each head:
 - **4K skin** textures
 - **GLB, FBX or a MetaHuman ZIP** for Unreal Engine (OBJ, STL and PLY on request)
 
-The skill is free and MIT-licensed. Making heads is a paid service: each head costs one head from your balance (USD 15),
-and a head that fails goes back to your balance. The skill always tells you the cost and your balance before it spends anything, and it asks before any
-batch of more than five heads.
+The skill is free and MIT-licensed. Making heads is a paid service: you pay in credits (1 head = 100 credits, USD 9.99
+per 100 credits). A head costs 100 credits from your balance, and a failed head's credits go back to your balance. The skill always tells you the cost and your balance before it spends anything, and it asks before more
+than 500 credits (5 heads).
 
 ## Install
 
