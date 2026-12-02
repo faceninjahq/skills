@@ -1,9 +1,9 @@
 ---
 name: faceninja
-description: Turn photos or a selfie of a person into a 3D head on MetaHuman topology with FaceNinja (faceninja.net) - GLB or FBX with the 52 ARKit blendshapes, OBJ/STL/PLY, 4K skin textures and a MetaHuman ZIP for Unreal Engine. Use when the user wants a 3D head, avatar or MetaHuman of themselves or a consenting adult from one or more photos, ARKit blendshapes for a real face, or a folder of photos converted in a batch. Paid service (credits: 1 head = 100 credits, USD 9.99 per head), so state the cost and balance before spending.
+description: Photo to MetaHuman - make a MetaHuman head from a photo or selfie with FaceNinja (faceninja.net): a 3D head on MetaHuman topology with the 52 ARKit blendshapes, 4K skin textures, GLB or FBX, OBJ/STL/PLY and a MetaHuman ZIP for Unreal Engine 5. Use when the user wants a 3D head, avatar or MetaHuman of themselves or a consenting adult from one or more photos, ARKit blendshapes for a real face, or a folder of photos converted in a batch. Paid service (credits: 1 head = 100 credits, USD 9.99 per head), so state the cost and balance before spending.
 license: MIT
 metadata:
-  version: "1.8.4"
+  version: "1.10.3"
   homepage: https://faceninja.net/agents
 ---
 
@@ -157,6 +157,27 @@ figures and automatic checks" below). Tell the user so before you start.
   `--scan`. Only when the user asks for makeup.
 - A photo is checked before anything is spent: a file that is not an image (a web page saved as `photo.jpg` by a
   failed download) stops with exit 2, `unsupported_media_type`.
+- A face with too few pixels to read (1.10.1): when it is the main photo the head fails `face_too_small` (exit 6, credits back)
+  and the output names the photo, the face's width and the width needed; when it is another photo the head is made without
+  it and the output says `Made without photo N` (the head's `photos_left_out`). Tell the user which photo and how to
+  replace it: closer (the face about a third of the photo's height, or a head-and-shoulders photo), the original file (a
+  messenger copy or a screenshot is smaller), no digital zoom. A closer photo would make the head better.
+- Side photos (1.10.3): a finished head made from several photos may carry `side_photos` when the photos did not show the
+  face from the front and both sides. The output then has a `Photos:` line: what the photos showed (front and one side
+  only, front only, or side photos that could not be used together), each photo that was not used with its reason (no face
+  found, not a picture, several people, blurred, turned too far, too small, another expression), and what would help. The
+  head is complete and usable as it is. Pass the line on in plain words: one more sharp photo turned about 30 degrees the
+  other way (or one each way), relaxed face, same place and light, usually gives a closer likeness in a new head. A new head
+  costs credits like any head: offer it, never start it on your own.
+- Exit 77 `photo_choice_required`: with several photos, one (or more) may show a different person than the main photo.
+  The head stopped before building; nothing is charged (the credits are held). **Ask the user; never choose for them.**
+  Tell them which photo it is (the message names its number in the order given and its file name; show it to them if
+  you can), and the two choices: continue without it (the head is built from the photos that remain, at no extra charge;
+  that may be the main photo alone; **fewer photos can make the head less accurate**) or cancel (its credits go back to the balance). Only after they
+  choose: `FN choose ID --continue --confirmed-by-user --wait --json` (same `--formats` / `--out` as `make`), or
+  `FN choose ID --cancel`. If the photo really is the same person, they may prefer to cancel and send other photos of
+  that person. With no answer in 72 hours the head is cancelled and its credits go back. Another photo can be asked
+  about after they continue: answer it the same way.
 
 Good photos: one sharp, well-lit photo of one adult face is enough; extra photos of the same person from other angles
 help. **Put the front photo first** and keep the same neutral expression, mouth closed, in every photo. The first photo
@@ -216,11 +237,51 @@ FN batch ./photos --out ./faceninja-out --max-wait 540 --json
   confirmed the total cost shown by the dry run.
 - Running the same batch again resumes; nothing is created twice. Files go to `<out>/<person>/`.
 - Photos only: scan options are refused. A scan is `FN make --scan` (section 4).
+- **Refused requests slow the account down.** More than 5 refusals in an hour (heads that fail on their photos, photos the
+  upload check refuses) make new heads wait 1 s, then 2, 4 … up to 60 s between creates, for every key and Factory session
+  of the account (one per wait while it lasts). Look at the photos before a big batch, leave out doubtful ones, and do not
+  start many heads at once from code: one create after another is enough. A completed head clears the count.
 
 ## 6. Other commands
 
-`FN status ID [--wait]` (with the capture check of a scan head, the head's versions and its makeup look), `FN download ID --formats glb,fbx,zip --out DIR`, `FN list`, `FN samples` (the list; downloads are on the website), `FN logout` (revokes the saved key),
+`FN status ID [--wait]` (with the capture check of a scan head, the head's versions and its makeup look), `FN download ID --formats glb,fbx,zip --out DIR`, `FN list [--all]`, `FN samples` (the list; downloads are on the website), `FN logout` (revokes the saved key),
 `FN update [--check | --rollback]`, `FN guidance`, `FN attest [--check | --revoke]`.
+
+Everything else a person does in Factory has a command too (skill 1.9.0):
+
+| What | Command |
+| --- | --- |
+| Hair groom recipe off, stubble removed (when ordering) | `FN make … --no-groom --stubble none` (also `batch`) |
+| A smaller texture, PNG, DirectX normal map, no cornea, measured scale | `FN download ID --formats glb,fbx --texture-size 2k --texture png --normal-map directx --cornea none --scale measured` |
+| The head's extra files: web preview GLB, front render, groom recipe (JSON, notes), MetaHuman match, texture masks, a scan's cameras | `FN download ID --formats preview,render,groom,groom_md,match,masks,cameras` or `--formats extras` (every one the head has) |
+| The premium hair & outfit preview (two still images, free) | `FN download ID --formats premium` |
+| Delete a head; a head still being built is cancelled and its credits go back | `FN delete ID --yes` |
+| The head's own photos (kept 7 days after it finishes): list, save, one ZIP, delete now | `FN photos ID [--download DIR \| --zip photos.zip \| --delete --yes]` |
+| Webhooks: list with recent deliveries, add, remove | `FN webhooks [--add https://… [--events head.completed,head.failed] \| --remove ID]` |
+| A private stream link of a head for OBS | `FN live ID [--new [--days 7] [--label "Stream"] \| --revoke LINK\|all]` |
+| The Creator Kit (the importers for your 3D tools and engines; included with the first purchase) | `FN kit [--check] [--out DIR]` |
+| Buy credits: the packs, then a payment page link the user opens and pays on | `FN buy` (the packs), `FN buy heads5 [--promo CODE] [--wait]` |
+| The purchase history (amount, credits, date, status) | `FN purchases [--all]` |
+| The invite link and what it brought | `FN referral` |
+
+- **Ask before `delete` and `photos --delete`.** They cannot be undone: show the user what goes, and add `--yes` only after
+  they say yes (without it they stop with exit 3 `confirmation_required`). Deleting heads while they are being built counts
+  toward the pause on new heads, as failed heads do: never use it to "retry" a head.
+- File options make a new file the first time (usually within a minute; after 20 minutes of waiting, exit 75 `still_preparing`: run it again). They shape
+  GLB, FBX and OBJ; STL and PLY take `--scale` only; the MetaHuman ZIP is always 4K PNG with a DirectX normal map. They are
+  made from the head's current version, so they do not go with `--version`.
+- `premium` is skipped with a reason while the preview is still being rendered (minutes after the head finishes) or when
+  the head has none. A server older than this skill says the preview is only on the head's page in Factory.
+- A webhook's signing secret and a live link are shown once: give them to the user, do not store them anywhere else.
+- **Buying is the user's own act.** Run `FN buy PACK` only when the user asks for credits, after telling them the pack and
+  its price. It gives a link to the payment page: the user opens it in a browser signed in to the same FaceNinja account and
+  pays there (tax, if any, is shown on that page). The link charges nothing by itself; never pay, fill in the payment form
+  or choose a payment method for the user. `--wait` waits until the payment added the credits (exit 75 after
+  `--max-wait`; the link keeps working). The welcome offer is only in Factory → Billing.
+- Not from the API, on purpose: refunds, invoices, turning auto-reload on, new API keys, accepting new terms
+  (`terms_not_accepted`: the user accepts them once in Factory, at the address the error names), account deletion and
+  recovery, sample downloads (website only), and the Live camera itself (it runs in the browser; nothing is uploaded).
+  For those, send the user to the page in Factory.
 
 ### A makeup look on a finished head (free during the beta)
 
@@ -244,8 +305,8 @@ files are always the newest version's, and the user gets an email. `FN status ID
 `FN download ID --version 1` downloads an earlier version's files (the formats it was delivered with) until the head's
 files expire. `--version` does not go with `--makeup`.
 
-Factory also shows a premium preview of every finished head (a still image with hair and an outfit, free); it is on the
-head's page at https://faceninja.net/factory, not in the API.
+Factory also shows a premium preview of every finished head (still images with hair and an outfit, free) on the head's
+page at https://faceninja.net/factory; `FN download ID --formats premium` saves them (`--version N`: an earlier version's).
 
 ## 7. Test mode (on request)
 
@@ -274,19 +335,24 @@ Set that URL as `FACENINJA_API_BASE` and sign in as in section 1, with the test 
 | 3 | `terms_not_accepted` | The user accepts the terms once at https://faceninja.net/factory, then run the same command again. |
 | 4 | `not_signed_in`, `unauthorized`, `access_denied`, `expired_token` | Sign in (section 1). |
 | 5 | `insufficient_credits` | Nothing was created or charged: the balance has fewer credits than the request needs. Tell the user to buy credits; do not retry. |
-| 1 | `photo_not_accepted`, `unreadable_photo` (at upload) | The upload check refused the photo: nothing was created or charged. Tell the user `message` (`kind` is `not_original`: a screenshot, a photo of a screen or TV, a drawing, a render or a heavily edited picture; `no_single_face`: no clear face, or more than one person; `blank`), and ask for an original photo of one person, taken with a camera, face clearly visible. Do not send the same file again. If they think the check is wrong: support@faceninja.net. |
-| 6 | `no_face`, `multiple_people`, `not_same_person`, `unreadable_photo`, `greyscale_photo`, `blurry_photo`, `duplicate_photos`, `face_too_small`, `content_rejected` | Its credits went back to your balance. Explain the reason and ask for better photos; do not resend the same ones. |
+| 1 | `photo_not_accepted`, `unreadable_photo` (at upload) | The upload check refused the photo: nothing was created or charged. Tell the user `message` (`kind` is `not_original`: a screenshot, a photo of a screen or TV, a drawing, a render or a heavily edited picture; `no_single_face`: no clear face, or more than one person; `blank`; `small_face`: the face is too small to judge, so ask for a closer photo with the face about a third of the photo's height, the original file), and ask for an original photo of one person, taken with a camera, face clearly visible. Do not send the same file again. If they think the check is wrong: support@faceninja.net. |
+| 6 | `no_face`, `multiple_people`, `not_same_person`, `unreadable_photo`, `greyscale_photo`, `blurry_photo`, `duplicate_photos`, `content_rejected` | Its credits went back to your balance. Explain the reason and ask for better photos; do not resend the same ones. |
+| 6 | `face_too_small` | The face in the main photo has too few pixels to read; its credits went back to your balance. The output names the photo, the face's width and the width needed (`error.photos`: `position`, `face_px`, `needed_px`). Tell the user which photo and how to replace it: take it closer (the face about a third of the photo's height, or a head-and-shoulders photo), send the original file (a messenger copy or a screenshot is smaller), do not zoom in digitally. Do not resend the same file. |
 | 6 | `too_few_views`, `too_many_photos`, `reconstruction_failed`, `inconsistent_capture` | A scan failed and its credits went back to your balance. Read `hint` and the capture check, and ask the user for new photos (section 4, Scan); do not resend the same files. |
 | 6 | `public_figure` | Refused automatically; its credits went back to your balance at once. Tell the user the photos may show a public figure and FaceNinja does not make heads of public figures. Do not try other photos of that person. |
 | 6 | `likeness_unverified` | Refused automatically; its credits went back to your balance at once. Tell the user the automatic check could not clear the photos, and ask for other photos of the same person. |
 | 6 | `likeness_declined`, `confirmation_expired` | The confirmation was declined or not given in 48 hours; its credits went back to your balance. Make it again if the user wants and answer in time. |
 | 6 | `build_failed`, `timeout` | Its credits went back to your balance. Retry once; then report it. |
 | 75 | `still_running`, `authorization_pending` | Run the same command again. |
+| 77 | `photo_choice_required` | A photo may show a different person than the main photo; the head stopped before building, held on the balance, not charged. Show the user which photo (the message names it) and ask: continue without it (no extra charge; fewer photos can make the head less accurate): `FN choose ID --continue --confirmed-by-user --wait`, or cancel (credits back): `FN choose ID --cancel`. Never choose for them. No answer in 72 hours cancels it (back on the balance). |
+| 6 | `photo_choice_cancelled`, `photo_choice_expired` | The user cancelled, or did not choose within 72 hours; its credits went back to your balance. Make it again with photos of one person if the user wants. |
 | 76 | `likeness_confirmation_required` | The automatic check is unsure about the person in the photos; the head is paused, held on the balance, not charged. Show the user the reason and the exact statement from the message and ask them. Only after they say yes run `FN confirm ID --confirmed-by-user --wait`; if they say no, `FN confirm ID --decline`. Never confirm for them. No answer in 48 hours ends the head (back on the balance). |
 | 75 | `licence_review_required` | The head is waiting on its page in Factory and is not being built. Send the user the link in `hint` and stop; do not rerun the command in a loop. |
 | 1 | `skill_update_required` | The skill is too old for the API and could not update itself: run `FN update`, then the same command. |
 | 1 | `busy` | FaceNinja is at capacity for now and nothing was charged. Tell the user to try again in an hour; do not retry in a loop. |
 | 1 | `not_available` | Scan is switched off right now; nothing was charged. Make the head from the photos without `--scan`. |
+| 1 | `rate_limited` with `kind` `refused_requests` | Too many of the account's requests were refused in the last hour (`reason_counts` says which: `no_face`, `face_too_small`, `photo_not_accepted` …), so new heads and uploads wait. The script waited once (up to a minute) and tried once more. Tell the user which photos were refused and why, get better ones (https://faceninja.net/photo-tips), and run the command again after `next_eligible_at`. Never retry in a loop: each new refusal doubles the wait (1, 2, 4 … 60 s). |
+| 1 | `too_many_failures` | 10 heads failed on their photos within 3 hours: new heads pause until `next_eligible_at` (at most 3 hours). Tell the user, ask for better photos, and run the command again after that time. |
 | 1 | `rate_limited`, `network`, `bad_response`, `internal_error`, other | The script already retried. Wait a minute and retry; quote `request_id` to support@faceninja.net. For `rate_limited` with `retry_after_s` above 90 the script did not wait: tell the user, and retry after that many seconds. |
 | 1 | `download_failed`, `download_corrupt` | The head is finished and paid for; only the download broke (the script already retried 3 times, resuming the file). Run the same command again, or `FN download ID`. Do not make a new head. |
 | 1 | `not_found` | No head with that id (or it is another account's): `FN list` shows yours. |

@@ -1,6 +1,6 @@
 {
   "name": "faceninja",
-  "description": "FaceNinja plugins for Claude Code: photo to a finished MetaHuman head.",
+  "description": "FaceNinja plugins for Claude Code: photo to MetaHuman, a finished MetaHuman head from a photo.",
   "owner": {
     "name": "FaceNinja",
     "email": "support@faceninja.net"
@@ -9,7 +9,7 @@
     {
       "name": "faceninja",
       "source": "./",
-      "description": "Turn a photo into a finished MetaHuman head from your AI agent: 52 ARKit blendshapes, 4K skin, GLB, FBX or a MetaHuman ZIP. Paid service: 100 credits (USD 9.99) per head.",
+      "description": "Photo to MetaHuman from your AI agent: a MetaHuman head from a photo, with 52 ARKit blendshapes, 4K skin, GLB, FBX or a MetaHuman ZIP for Unreal Engine 5. Paid service: 100 credits (USD 9.99) per head.",
       "license": "MIT",
       "homepage": "https://faceninja.net/agents?utm_source=github&utm_medium=referral&utm_campaign=skill_repo",
       "repository": "https://github.com/faceninjahq/skills",
@@ -18,7 +18,12 @@
         "3d-head",
         "avatar",
         "arkit",
-        "unreal-engine"
+        "unreal-engine",
+        "blendshapes",
+        "ue5",
+        "photo-to-3d",
+        "3d-avatar",
+        "vtuber"
       ],
       "category": "design"
     }

@@ -9,13 +9,21 @@ Standard library only, Python 3.9+, Linux, macOS and Windows (`python faceninja.
   faceninja.py make --scan PHOTO... [--focal-length auto|MM] [--texture pbr|raw] [--no-cleanup] ...
                                            a scan (beta): 2 to 15 photos of one session
   faceninja.py status ID [--wait] [--max-wait S]
-  faceninja.py download ID [--formats glb,fbx,zip] [--out DIR]
+  faceninja.py download ID [--formats glb,fbx,zip,extras,premium] [--texture-size 2k] [--scale measured] ... [--out DIR]
   faceninja.py batch DIR [--per-person-subfolders] [--yes] ...   (photos only)
-  faceninja.py list | logout
+  faceninja.py list [--all] | logout
+  faceninja.py delete ID --yes             delete a head (one still being built is cancelled; its credits go back)
+  faceninja.py photos ID [--download DIR | --zip FILE | --delete --yes]   a head's own photos
+  faceninja.py webhooks [--add URL [--events ...] | --remove ID]           the account's webhook endpoints
+  faceninja.py live ID [--new [--days N] [--label L] | --revoke LINK|all]  a head's private OBS stream links
+  faceninja.py kit [--check] [--out DIR]   the Creator Kit (included with the first purchase)
+  faceninja.py buy [PACK] [--promo CODE] [--wait]   a payment page link for credits (the user pays on it); no PACK: the packs
+  faceninja.py purchases [--all] | referral         the purchase history (no invoices); the invite link
   faceninja.py update [--check | --rollback]  update the skill now (it also updates itself, at most hourly)
   faceninja.py guidance                     the server's current rules and notices for agents
   faceninja.py attest [--check | --revoke]  the user's promise about the photos, asked once per computer (see below)
   faceninja.py confirm ID [--confirmed-by-user | --decline] [--wait]   answer a paused head's confirmation (exit 76)
+  faceninja.py choose ID --continue --confirmed-by-user [--wait] | --cancel   a head that asks about a photo (exit 77)
 
 Before the first head on a computer the user must confirm, themselves, that they have the right to use the photos and
 the consent of each person shown, that everyone shown is 18 or older, and that they follow the Content & Likeness
@@ -32,7 +40,8 @@ The API key comes from FACENINJA_API_KEY, else from the credentials file `login`
 
 Exit codes: 0 ok, 1 error, 2 bad usage, 3 needs the user's confirmation (--yes, or `attest`), 4 not signed in or sign-in refused,
 5 not enough credits on the balance, 6 the head failed (its credits go back to your balance), 75 still running or still waiting (run the command again),
-76 the head waits for the user's confirmation about the person in the photos (show them the statement; see `confirm`).
+76 the head waits for the user's confirmation about the person in the photos (show them the statement; see `confirm`),
+77 the head waits for the user's choice: a photo may show a different person (continue without it, or cancel; see `choose`).
 """
 import argparse
 import calendar
@@ -40,6 +49,7 @@ import hashlib
 import datetime
 import http.client
 import json
+import math
 import mimetypes
 import os
 import platform
@@ -57,7 +67,29 @@ import uuid
 import webbrowser
 from pathlib import Path
 
-__version__ = "1.8.4"   # 1.8.4: guidance only: SKILL.md says 14 free sample heads (eight Real-life detail, six Creator style); 1.8.3: guidance only: SKILL.md and reference/api.md tell the person to take off glasses (even clear ones), hats and
+__version__ = "1.10.3"  # 1.10.3: a completed head whose photos did not show the face from both sides says so (side_photos): what
+                        #        the photos showed, which photos were not used and why, and what one more photo would do in a new
+                        #        head. Shown as the server words it. Older servers never send it.
+                        # 1.10.2: a refused upload may carry kind small_face (the face is too small to judge: a closer photo); shown as
+                        #        the server words it, like every kind. Older servers never send it.
+                        # 1.10.1: a face with too few pixels to read: face_too_small shows each photo with the face's width and
+                        #        the width needed (error.photos), how to replace it and the photo-tips link (error.hint); a completed head made
+                        #        without such a photo says so (photos_left_out). Older servers send neither: nothing changes.
+                        # 1.10.0: the refusal back-off (429 rate_limited, kind refused_requests: too many of the account's requests were
+                        #        refused in the last hour): waits the server's clock once (up to a minute) and retries once, then stops
+                        #        with retry_after_s, next_eligible_at and reason_counts in the error (never a loop); too_many_failures
+                        #        and upload_paused carry next_eligible_at too. Servers before it never send the kind.
+                        # 1.9.1: a head whose photo may show a different person stops as awaiting_photo_choice (exit 77) instead of
+                        #        failing; choose ID --continue --confirmed-by-user (built from the other photos, no new charge,
+                        #        maybe less accurate) or --cancel (credits back). Older servers never send that status.
+                        # 1.9.0: what Factory does, from the command line too: delete (cancels a head still being built),
+                        #        make/batch --no-groom and --stubble, download --formats with the head's extras (preview, render, groom,
+                        #        groom_md, match, masks, cameras, extras) and premium (the premium preview's images; a server without
+                        #        the route says so), download --texture-size/--texture/--normal-map/--cornea/--scale (the file options),
+                        #        photos (list, save, ZIP, delete), webhooks, live (OBS links), kit (the Creator Kit), list --all,
+                        #        buy (a payment page link the user pays on; --wait), purchases (no invoices), referral. Commands
+                        #        that need a newer server say so (404 "No route") and change nothing.
+                        # 1.8.4: guidance only: SKILL.md says 14 free sample heads (eight Real-life detail, six Creator style); 1.8.3: guidance only: SKILL.md and reference/api.md tell the person to take off glasses (even clear ones), hats and
                         #        face jewellery and to keep hair off the face before the photos. Commands are unchanged.
                         # 1.8.2: status, make and batch say when a head that is still processing has its 3D preview ready (viewer_ready_at);
                         #        nothing else changes: the formats still wait for completed (a file asked for too early is exit 75 head_not_ready).
@@ -116,6 +148,22 @@ BATCH_CONFIRM_ABOVE = 5
 HEAD_CREDITS = 100   # credits in one head; the CLI always uses the server's own prices.credits_per_head (older servers: 1500)
 FORMATS = {"glb": "glb", "fbx": "fbx", "obj": "obj", "stl": "stl", "ply": "ply", "zip": "metahuman_zip", "metahuman_zip": "metahuman_zip"}
 ALL_FORMATS = ["glb", "fbx", "obj", "stl", "ply", "metahuman_zip"]
+# 1.9.0: the extra files a finished head lists in `assets` (and a scan's cameras), as Factory shows them: --formats takes their
+# names too, `extras` is every one the head has. They are files as they were delivered: no ARKit choice and no file options.
+ASSET_KINDS = {"preview": "preview_glb", "preview_glb": "preview_glb", "render": "render_front", "render_front": "render_front",
+               "groom": "groom_json", "groom_json": "groom_json", "groom_md": "groom_md", "match": "metahuman_match",
+               "metahuman_match": "metahuman_match", "masks": "texture_masks", "texture_masks": "texture_masks",
+               "cameras_json": "cameras_json", "cameras_gltf": "cameras_gltf"}
+EXTRA_ALIASES = {"extras": None, "cameras": ("cameras_json", "cameras_gltf")}
+# 1.9.0: the premium hair & outfit preview images (two views), when the server makes them for the head
+PREMIUM_KIND = "premium_preview"
+# 1.9.0: file options for a model format (the API's file variants), and the formats each one shapes
+FILE_OPTIONS = {"texture_size": ("1k", "2k", "4k"), "texture": ("jpg", "png", "none"), "normal_map": ("opengl", "directx"),
+                "cornea": ("blend", "transmission", "none"), "scale": ("standard", "measured")}
+FILE_OPTION_DEFAULTS = {"texture_size": "4k", "texture": "jpg", "normal_map": "opengl", "cornea": "blend", "scale": "standard"}
+FILE_OPTIONS_APPLY = {"glb": ("texture", "normal_map", "texture_size", "cornea", "scale"), "fbx": ("texture", "normal_map", "texture_size", "cornea", "scale"),
+                      "obj": ("texture", "normal_map", "texture_size", "cornea", "scale"), "stl": ("scale",), "ply": ("scale",), "metahuman_zip": ()}
+WEBHOOK_EVENTS = ("head.completed", "head.failed", "head.awaiting_confirmation", "head.awaiting_photo_choice")
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp",
                ".heic": "image/heic", ".heif": "image/heif", ".avif": "image/avif"}
 # a scan (scan_reconstruction): 2 to 15 photos of one session, or one video of a slow head turn
@@ -135,12 +183,16 @@ BATCH_SKIPPED = "Skipped {} file(s) that are not photos: batch makes heads from 
 VIDEO_CLOSED = "Scans from a video are not available yet; make the scan from 2 to {} photos of one session with --scan."
 UPLOAD_TRIES = 3            # a video upload cut short is sent again from the start (its link lasts an hour)
 FINAL = ("completed", "failed", "deleted")
+USER_WAITS = ("awaiting_confirmation", "awaiting_photo_choice")   # 1.9.1: statuses only the user can move on
 STATE_FILE = ".faceninja.json"
 DOWNLOAD_TRIES = 3          # a download cut short is retried (and resumed) this many times, with a fresh link each time
 LONG_RETRY_AFTER_S = 90     # a server that asks for a longer pause than this is not waited for: the command fails and says how long
+BACKOFF_WAIT_MAX_S = 75     # 1.10.0: the refusal back-off's wait (1 to 60 s) is waited for once, up to this; longer is reported
+BACKOFF_FIELDS = ("next_eligible_at", "reason_counts", "refusals", "counted", "room", "window_s", "failed_in_window")
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFIRM, EXIT_AUTH, EXIT_CREDITS, EXIT_FAILED, EXIT_PENDING = 0, 1, 2, 3, 4, 5, 6, 75
 EXIT_LIKENESS = 76   # the head waits for the user's confirmation about the person in the photos
+EXIT_PHOTO_CHOICE = 77   # 1.9.1: the head waits for the user's choice: a photo may show a different person
 
 # The promise the user makes once per computer. A new version asks again.
 ATTESTATION_VERSION = "2026-10-25"
@@ -339,6 +391,7 @@ class Api:
                 raise not_signed_in(self.base)
             h["Authorization"] = "Bearer " + self.key
         attempt = 0
+        backoff_waited = False   # 1.10.0: the refusal back-off is waited for once per call
         while True:
             attempt += 1
             req = urllib.request.Request(url, data=data, method=method, headers=h)
@@ -368,6 +421,21 @@ class Api:
                                   exit_code=EXIT_AUTH,
                                   hint="Run: python faceninja.py login --force" + ("   (first unset FACENINJA_API_KEY: it wins over the saved key)" if os.environ.get("FACENINJA_API_KEY") else ""),
                                   status=401, request_id=err.get("request_id"))
+                # 1.10.0: the refusal back-off: the account's requests keep being refused, so new heads and uploads wait 1 s, 2 s,
+                # 4 s ... (up to 60 s). Wait the server's clock once and send the same request once more; a second refusal is
+                # reported with the numbers, so the agent fixes the photos instead of retrying in a loop.
+                if e.code == 429 and err.get("kind") == "refused_requests":
+                    wait = backoff_wait(err, retry_after)
+                    if not backoff_waited and wait <= BACKOFF_WAIT_MAX_S:
+                        backoff_waited = True
+                        if self.out:
+                            self.out.say("  {} Waiting {} s, then trying once more.".format(plain(err.get("message") or "Too many refused requests.", 300), wait))
+                        time.sleep(wait)
+                        continue
+                    raise FNError(err.get("message") or "Too many refused requests from this account.", code="rate_limited", status=429,
+                                  hint=(err.get("hint") or "") + ("" if err.get("hint") else "Change the refused photos, then try again after next_eligible_at."),
+                                  request_id=err.get("request_id"),
+                                  data=dict({"retry_after": wait, "kind": "refused_requests"}, **{k: err[k] for k in BACKOFF_FIELDS if k in err}))
                 # a re-download limit lasts hours, and a long Retry-After (the per-network sign-in limit says 10 minutes) would run
                 # past an agent's shell timeout in silence: say so instead of retrying
                 if (attempt <= retries and (e.code == 429 or e.code in (500, 502, 503, 504)) and err.get("code") not in ("redownload_limited", "makeup_limit")
@@ -386,7 +454,9 @@ class Api:
                                         # 1.5.0: terms_not_accepted names the version to accept and where
                                         **{k: err[k] for k in ("terms_version", "accepted_version", "terms_url", "terms_changes", "accept_url") if k in err},
                                         # 1.7.0: makeup_limit lists the looks already made
-                                        **{k: err[k] for k in ("limit", "looks") if k in err}))
+                                        **{k: err[k] for k in ("limit", "looks") if k in err},
+                                        # 1.10.0: too_many_failures / upload_paused say when (next_eligible_at)
+                                        **{k: err[k] for k in BACKOFF_FIELDS if k in err}))
             except (urllib.error.URLError, http.client.HTTPException, OSError) as e:   # URLError, a cut-off answer (IncompleteRead), TLS and socket errors
                 if attempt <= retries:
                     wait = min(2 ** attempt, 30)
@@ -397,16 +467,19 @@ class Api:
                 raise FNError("Cannot reach {}: {}".format(self.base, getattr(e, "reason", e)), code="network",
                               hint="Check the connection, or FACENINJA_API_BASE if you changed the server.")
 
-    def download(self, url, dest, expect_bytes=None, expect_sha=None):
+    def download(self, url, dest, expect_bytes=None, expect_sha=None, auth=False):
         """GET a signed link (never with the API key) into dest, checking size and SHA-256. A transfer cut short keeps its
         `.part` file and raises download_failed; the next call resumes it with an HTTP Range request. dest only appears
-        once the file is complete and its checksum matches."""
+        once the file is complete and its checksum matches. 1.9.0: auth=True sends the key, to FaceNinja's own API paths only
+        (a head's photo ZIP is streamed by the API itself, not by a signed link)."""
         tmp = dest.with_name(dest.name + ".part")
         have = tmp.stat().st_size if tmp.exists() else 0
         if have and (not expect_bytes or have >= expect_bytes):
             tmp.unlink()    # not the start of this file
             have = 0
         headers = {"User-Agent": self.ua}
+        if auth and self.key and url.startswith(self.base + "/v1/"):
+            headers["Authorization"] = "Bearer " + self.key
         if have:
             headers["Range"] = "bytes={}-".format(have)
         h = hashlib.sha256()
@@ -443,6 +516,30 @@ class Api:
         os.replace(str(tmp), str(dest))
         return n, h.hexdigest()
 
+
+    def location(self, path):
+        """1.9.0: GET an API path that answers with a redirect to a signed link (the Creator Kit) and return that link,
+        without following it (the link is fetched by download(), never with the key)."""
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a, **k):
+                return None
+        req = urllib.request.Request(self.base + path, method="GET", headers={"Accept": "application/json", "User-Agent": self.ua,
+                                     "FaceNinja-Skill-Version": __version__, "Authorization": "Bearer " + (self.key or "")})
+        try:
+            with urllib.request.build_opener(NoRedirect).open(req, timeout=60) as res:
+                raise FNError("Expected a download link from {}, got HTTP {}.".format(path, res.status), code="unexpected_answer")
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                return e.headers["Location"]
+            text = e.read().decode("utf-8", "replace")
+            try:
+                err = (json.loads(text) or {}).get("error") if text.strip().startswith("{") else None
+            except ValueError:
+                err = None
+            err = err if isinstance(err, dict) else {}
+            raise FNError(err.get("message") or "HTTP {} from {}".format(e.code, path), code=err.get("code") or "http_{}".format(e.code),
+                          hint=err.get("hint"), status=e.code, request_id=err.get("request_id"),
+                          exit_code=EXIT_AUTH if e.code == 401 else EXIT_ERROR)
 
     def upload(self, slot, path, size):
         """PUT a file to an upload slot's link (POST /v1/photos/uploads), streamed from disk: exactly the headers the slot
@@ -524,6 +621,16 @@ def parse_json(text, status, base):
     except ValueError:
         raise FNError("{} answered HTTP {} with something that is not JSON (a proxy, captive portal or outage page?).".format(base, status),
                       code="bad_response", hint="Check the connection or FACENINJA_API_BASE, then run the command again.", status=status)
+
+
+def backoff_wait(err, retry_after):
+    """1.10.0: whole seconds until the server's clock for a refusal back-off: next_eligible_at, else Retry-After (at least 1)."""
+    at = err.get("next_eligible_at")
+    try:
+        left = calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ")) - time.time() if at else 0
+    except (TypeError, ValueError):
+        left = 0
+    return max(1, int(math.ceil(max(left, float(_int(err.get("retry_after_s"), 0)), float(retry_after or 0)))))
 
 
 def _int(v, d):
@@ -773,7 +880,13 @@ def cmd_logout(args, out):
 
 # ---- heads ------------------------------------------------------------------------------------------------------------
 
+FORMATS_HELP = ("glb, fbx, obj, stl, ply, zip (MetaHuman ZIP) or all; extras: preview, render, groom, groom_md, match, masks, "
+                "cameras, premium, or extras (every extra the head has)")
+
+
 def parse_formats(s):
+    """--formats → the file kinds to fetch. 1.9.0: the head's extra files (ASSET_KINDS), `cameras` (both camera files),
+    `premium` (the premium preview's images) and `extras` (every extra file the head lists, resolved per head) too."""
     out = []
     for f in (s or "").replace(" ", "").lower().split(","):
         if not f:
@@ -782,9 +895,39 @@ def parse_formats(s):
             out.extend(ALL_FORMATS)
         elif f in FORMATS:
             out.append(FORMATS[f])
+        elif f in ASSET_KINDS:
+            out.append(ASSET_KINDS[f])
+        elif f == "cameras":
+            out.extend(EXTRA_ALIASES["cameras"])
+        elif f in ("extras", "premium", PREMIUM_KIND):
+            out.append("extras" if f == "extras" else PREMIUM_KIND)
         else:
-            raise FNError("Unknown format {!r}. Use glb, fbx, obj, stl, ply, zip (MetaHuman ZIP) or all.".format(f), code="invalid_request", exit_code=EXIT_USAGE)
+            raise FNError("Unknown format {!r}. Use {}.".format(f, FORMATS_HELP), code="invalid_request", exit_code=EXIT_USAGE)
     return list(dict.fromkeys(out))
+
+
+def parse_file_options(args):
+    """1.9.0: download --texture-size/--texture/--normal-map/--cornea/--scale → the API's file options (defaults left out)."""
+    o = {}
+    for k in FILE_OPTIONS:
+        v = getattr(args, k, None)
+        if v is None:
+            continue
+        v = str(v).strip().lower()
+        if v not in FILE_OPTIONS[k]:
+            raise FNError("--{} is one of {}.".format(k.replace("_", "-"), ", ".join(FILE_OPTIONS[k])), code="invalid_request", exit_code=EXIT_USAGE)
+        if v != FILE_OPTION_DEFAULTS[k]:
+            o[k] = v
+    return o
+
+
+def file_options_for(fmt, opts):
+    """The file options that shape `fmt` (the API refuses one that does not apply: field_not_applicable). Cornea on OBJ and
+    FBX is only `none` (those formats carry no cornea material choice)."""
+    keep = {k: v for k, v in (opts or {}).items() if k in FILE_OPTIONS_APPLY.get(fmt, ())}
+    if fmt in ("obj", "fbx") and keep.get("cornea") not in (None, "none"):
+        keep.pop("cornea")
+    return keep
 
 
 def parse_makeup(look, pairs, flag="--makeup"):
@@ -818,7 +961,7 @@ def parse_makeup(look, pairs, flag="--makeup"):
 
 
 def order_options(args):
-    """The options --refine, --makeup and --sex add to a new head (an empty dict without them)."""
+    """The options --refine, --makeup, --sex, --no-groom and --stubble add to a new head (an empty dict without them)."""
     o = {}
     sex = (getattr(args, "sex", None) or "auto").strip().lower()   # 1.8.0: auto sends nothing (the request is the one it always was)
     if sex not in ("auto", "female", "male"):
@@ -833,6 +976,18 @@ def order_options(args):
         if not 0 <= refine <= REFINE_MAX:
             raise FNError("--refine is a whole percent from 0 to {} (0: exactly as in the photos).".format(REFINE_MAX), code="invalid_request", exit_code=EXIT_USAGE)
         o["refine"] = refine
+    # 1.9.0: --no-groom and --stubble, as Factory's Hair step sends them (left out: the request is the one it always was)
+    if getattr(args, "no_groom", False):
+        if getattr(args, "scan", False):
+            raise FNError("--no-groom applies to heads made from photos; a scan makes no groom recipe. Leave --no-groom out.",
+                          code="field_not_applicable", exit_code=EXIT_USAGE)
+        o["groom"] = False
+    stubble = getattr(args, "stubble", None)
+    if stubble:
+        if getattr(args, "scan", False) and getattr(args, "texture", None) == "raw":
+            raise FNError("--stubble applies to the pbr texture; a raw texture is the skin as the photos show it. Leave --stubble out.",
+                          code="field_not_applicable", exit_code=EXIT_USAGE)
+        o["stubble"] = stubble
     look, mo = parse_makeup(getattr(args, "makeup", None), getattr(args, "makeup_option", None))
     if look and look != "none":
         o["makeup"] = look
@@ -1282,7 +1437,7 @@ def create_head(api, out, photos, name, public_figure=False, scan=None, video=No
         e.hint = e.hint or (scan_hint(e.code, api.base, video=bool(video)) if scan else None)
         if e.code == "insufficient_credits":
             e.exit_code = EXIT_CREDITS
-            e.hint = "Buy credits at {}/factory#/billing".format(api.base)
+            e.hint = "Buy credits at {}/factory#/billing, or get a payment link for the user: python faceninja.py buy".format(api.base)
         elif e.code == "terms_not_accepted":
             e.exit_code = EXIT_CONFIRM
             e.hint = "The user accepts the terms once at {}/factory (one checkbox), then run this again.".format(api.base) + (
@@ -1369,8 +1524,41 @@ def wait_head(api, out, head_id, max_wait=0):
                           data={"head": h})
         if h.get("status") == "awaiting_confirmation":
             raise likeness_confirmation_needed(api.base, h)
+        if h.get("status") == "awaiting_photo_choice":
+            raise photo_choice_needed(api.base, h)
         if h.get("status") in FINAL:
             return h
+
+
+def photo_label(p):
+    """'photo 3 ("IMG_0042.jpg")' for one entry of photo_choice.photos."""
+    return "photo {}{}".format(p.get("position"), ' ("{}")'.format(p["filename"]) if p.get("filename") else "")
+
+
+def remain_text(left):
+    """What a continued head is built from: the main photo always remains, and it may be the only one."""
+    try:
+        n = int(left)
+    except (TypeError, ValueError):
+        return "the photos that remain"
+    return "the main photo alone" if n <= 1 else "the {} photos that remain (the main photo among them)".format(n)
+
+
+def photo_choice_needed(base, h):
+    """1.9.1: the head stopped before building: a photo may show a different person than the main photo. Only the user chooses."""
+    c = h.get("photo_choice") or {}
+    photos = c.get("photos") or []
+    which = ", ".join(photo_label(p) for p in photos) or "one of the photos"
+    return FNError(
+        "Head {} stopped before building: {} may show a different person than the main photo. It is held on the balance, not charged. "
+        "Ask the user, and show them {}: continue without {} (the head is built from {} at no extra charge; fewer photos can make "
+        "the head less accurate), or cancel (its credits go back to the balance). They have until {}; with no answer it is cancelled and its "
+        "credits go back.".format(h.get("id"), which, "that photo" if len(photos) <= 1 else "those photos", "it" if len(photos) <= 1 else "them",
+                                  remain_text(c.get("photos_left")), c.get("expires_at")),
+        code="photo_choice_required", exit_code=EXIT_PHOTO_CHOICE,
+        hint="Only after the user chooses, run: python faceninja.py choose {id} --continue --confirmed-by-user --wait   (to cancel: choose {id} --cancel). "
+             "Or they choose in Factory: {base}/factory#/heads/{id}. Running this command again does not change anything. Never choose on the user's behalf.".format(id=h.get("id"), base=base),
+        data={"id": h.get("id"), "head": h, "photo_choice": c})
 
 
 def likeness_confirmation_needed(base, h):
@@ -1441,6 +1629,40 @@ def version_lines(h):
     return lines
 
 
+def small_face_lines(h):
+    """1.10.1: the photos whose faces had too few pixels to read: a failed head's error.photos, a completed head's
+    photos_left_out (made without them). Feature-detected: a server without the fields gives no lines."""
+    err = h.get("error") if isinstance(h.get("error"), dict) else {}
+    lines = []
+    if err.get("code") == "face_too_small":
+        for p in err.get("photos") or []:
+            if isinstance(p, dict):
+                lines.append("Photo {}: the face is about {} px across; at least {} px are needed.".format(p.get("position"), p.get("face_px"), p.get("needed_px")))
+    for p in h.get("photos_left_out") or []:
+        if isinstance(p, dict):
+            lines.append("Made without photo {}: its face is too small to read (about {} px across; at least {} px are needed). "
+                         "A closer photo would make the head better.".format(p.get("position"), p.get("face_px"), p.get("needed_px")))
+    if h.get("photos_left_out"):
+        lines.append("Take it closer (the face about a third of the photo's height), send the original file, and do not zoom in digitally.")
+        hint = next((p.get("hint") for p in h["photos_left_out"] if isinstance(p, dict) and str(p.get("hint") or "").startswith("http")), None)
+        if hint:
+            lines.append("Photo tips: " + hint)
+    return lines
+
+
+def side_photo_lines(h):
+    """1.10.3: a completed head whose photos did not show the face from the front and both sides: what they showed, which
+    photos were not used and why, and what one more photo would do (side_photos.message, the server's words). The head is
+    complete; the advice is for a new head. Feature-detected: a server without the field gives no lines."""
+    s = h.get("side_photos")
+    if not isinstance(s, dict) or not isinstance(s.get("message"), str) or not s["message"].strip():
+        return []
+    lines = ["Photos: " + s["message"].strip()]
+    if str(s.get("hint") or "").startswith("http"):
+        lines.append("Photo tips: " + s["hint"])
+    return lines
+
+
 def look_lines(h):
     """1.7.0: the makeup look ordered with the head, and the look made for it later (one a head, free during the beta)."""
     o = h.get("options") or {}
@@ -1467,7 +1689,9 @@ def head_failure(h, base):
         "greyscale_photo": "A photo is black and white or sepia: send colour photos, without a filter.",
         "blurry_photo": "A photo is heavily blurred: send a sharp one.",
         "duplicate_photos": "The same photo was sent twice: send a different photo for each view.",
-        "face_too_small": "The face in a photo is too small: send the original, full-size photo.",
+        "face_too_small": "The face in a photo is too small: take it closer (the face about a third of the photo's height, or a "
+                          "head-and-shoulders photo), send the original file (not a messenger copy or a screenshot), and do not zoom in "
+                          "digitally." + (" Photo tips: " + err["hint"] if str(err.get("hint") or "").startswith("http") else ""),
         "content_rejected": "The photo was refused by the content check (people under 18, nudity, or not a real photo).",
         "public_figure": "FaceNinja does not make heads of public figures. Use photos of yourself, or of an adult who agreed.",
         "likeness_unverified": "The automatic check could not clear these photos. Try other photos of the same person: recent, sharp, one face clearly visible.",
@@ -1480,6 +1704,9 @@ def head_failure(h, base):
     msg = "Head {} {}: {}{}".format(h.get("id"), h.get("status"), err.get("message") or code,
                                    " Its credits went back to your balance." if held == "released"
                                    and not any(w in said for w in ("returned", "back to your balance", "not charged", "nothing was charged", "refunded")) else "")
+    small = small_face_lines(h) if code == "face_too_small" else []   # 1.10.1: the photo, its face's width and the width needed
+    if small:
+        msg += "\n" + "\n".join(small)
     return FNError(msg, code=code, hint=hint, exit_code=EXIT_FAILED, data=dict({"head": h}, **({"scan": scan} if scan is not None else {})))
 
 
@@ -1510,12 +1737,72 @@ def file_link(api, out, head_id, body):
         time.sleep(min(60, max(5, _int(headers.get("Retry-After"), 15))))
 
 
-def download_files(api, out, head_id, formats, out_dir, arkit=None, extra=None):
-    """extra: more fields for every file request (1.7.0: `version`, or `makeup` with `makeup_options`)."""
+def head_extras(api, head_id, head=None):
+    """1.9.0: the extra files a head lists (its `assets` kinds, and a scan's camera files in `files`), in a fixed order."""
+    if head is None:
+        _, head, _ = api.call("GET", "/v1/heads/{}".format(head_id))
+    kinds = [a.get("kind") for a in (head.get("assets") or []) if isinstance(a, dict)]
+    kinds += [f.get("format") for f in (head.get("files") or []) if isinstance(f, dict) and f.get("format") in EXTRA_ALIASES["cameras"]]
+    order = list(dict.fromkeys(ASSET_KINDS.values()))
+    return sorted(set(k for k in kinds if k in order), key=order.index)
+
+
+def premium_files(api, out, head_id, out_dir, version=None):
+    """1.9.0: the premium hair & outfit preview's images (GET /v1/heads/{id}/premium-preview). A server without the route
+    (before the Worker that has it) answers 404 not_found for the path: said plainly, nothing else changes."""
+    q = "?version={}".format(int(version)) if version else ""
+    try:
+        _, p, _ = api.call("GET", "/v1/heads/{}/premium-preview{}".format(head_id, q))
+    except FNError as e:
+        if e.status == 404 and "No route" in str(e):
+            return [], [{"format": PREMIUM_KIND, "reason": "This server does not offer the premium preview through the API yet; it is on the head's page in Factory."}]
+        raise
+    status = (p or {}).get("status")
+    if status != "done":
+        reason = {"pending": "The premium preview is still being rendered{}; run download again later.".format(
+                      " (about {} min)".format(max(1, int(p["eta_s"]) // 60)) if (p or {}).get("eta_s") else ""),
+                  "failed": "The premium preview could not be made for this head."}.get(status, "This head has no premium preview.")
+        prev = (p or {}).get("previous")
+        if isinstance(prev, dict) and prev.get("images"):
+            reason += " An earlier version's preview exists: add --version {}.".format(prev.get("version"))
+        out.say("  skipped {}: {}".format(PREMIUM_KIND, reason))
+        return [], [{"format": PREMIUM_KIND, "reason": reason, "status": status}]
+    saved = []
+    for img in p.get("images") or []:
+        u = img.get("download_url") or img.get("url")
+        if not u:
+            continue
+        v = p.get("version")
+        dest = out_dir / safe_name("{}-premium-{}{}.webp".format(head_id, img.get("view") or len(saved), "-v{}".format(v) if v and v > 1 else ""))
+        n, sha = api.download(u, dest)
+        out.say("  saved {} ({:.1f} MB)".format(dest, n / 1e6))
+        saved.append({"format": PREMIUM_KIND, "view": img.get("view"), "version": p.get("version"), "path": str(dest), "bytes": n, "sha256": sha})
+    return saved, []
+
+
+def download_files(api, out, head_id, formats, out_dir, arkit=None, extra=None, file_opts=None, head=None):
+    """extra: more fields for every file request (1.7.0: `version`, or `makeup` with `makeup_options`).
+    1.9.0: file_opts (the file options of the model formats), the head's extra files and the premium preview."""
     out_dir.mkdir(parents=True, exist_ok=True)
     saved, skipped = [], []
+    if "extras" in formats:
+        at = formats.index("extras")
+        formats = list(dict.fromkeys(formats[:at] + head_extras(api, head_id, head) + formats[at + 1:]))
     for fmt in formats:
-        body = dict({"format": fmt}, **(extra or {}))
+        if fmt == PREMIUM_KIND:
+            got, miss = premium_files(api, out, head_id, out_dir, (extra or {}).get("version"))
+            saved += got
+            skipped += miss
+            continue
+        model = fmt in ALL_FORMATS
+        body = {"format": fmt}
+        for k, v in (extra or {}).items():
+            # a look applies to the model formats and the web preview; the other extras are the head's files as delivered
+            if k.startswith("makeup") and not (model or fmt == "preview_glb"):
+                continue
+            body[k] = v
+        if model:
+            body.update(file_options_for(fmt, file_opts))
         if arkit is not None and fmt in ("glb", "fbx"):
             body["arkit"] = arkit
         try:
@@ -1651,7 +1938,7 @@ def cmd_make(args, out):
             for line in capture_lines(head.get("scan"), args.base):
                 out.say(line)
             raise head_failure(head, args.base)
-        saved, skipped = download_files(api, out, head["id"], formats, out_dir, args.arkit)
+        saved, skipped = download_files(api, out, head["id"], formats, out_dir, args.arkit, head=head)
     except FNError as e:
         if e.exit_code in (EXIT_ERROR, EXIT_AUTH) and "id" not in (e.data or {}):
             # the head exists and is paid: an error from here on (network, server, key) must not read like "nothing happened"
@@ -1662,7 +1949,12 @@ def cmd_make(args, out):
     result.update(status="completed", files=saved, skipped=skipped)
     if head.get("scan") is not None:
         result["scan"] = head["scan"]
-    out.result(result, "\n".join(["Done: head {} saved to {}".format(head["id"], out_dir)] + capture_lines(head.get("scan"), args.base)))
+    if head.get("photos_left_out"):
+        result["photos_left_out"] = head["photos_left_out"]
+    if head.get("side_photos"):
+        result["side_photos"] = head["side_photos"]
+    out.result(result, "\n".join(["Done: head {} saved to {}".format(head["id"], out_dir)] + capture_lines(head.get("scan"), args.base)
+                                  + small_face_lines(head) + side_photo_lines(head)))
 
 
 def cmd_status(args, out):
@@ -1672,7 +1964,7 @@ def cmd_status(args, out):
     else:
         _, h, _ = api.call("GET", "/v1/heads/{}".format(args.id))
     files = [f.get("format") + ("+arkit" if f.get("arkit") else "") for f in (h.get("files") or [])]
-    capture = capture_lines(h.get("scan"), args.base) + version_lines(h) + look_lines(h)
+    capture = capture_lines(h.get("scan"), args.base) + small_face_lines(h) + side_photo_lines(h) + version_lines(h) + look_lines(h)
     out.result({"ok": True, "head": h},
                "{} {}: {}{}".format(h["id"], "(" + h["name"] + ")" if h.get("name") else "", head_line(h),
                                      "\nFiles: " + ", ".join(files) if files else "") +
@@ -1726,6 +2018,60 @@ def cmd_confirm_likeness(args, out):
                "Done: head {} saved to {}".format(h["id"], out_dir))
 
 
+def cmd_choose(args, out):
+    """1.9.1: the user's choice for a head that asks about a photo that may show a different person (exit 77). An agent shows the
+    photo(s), says that fewer photos can make the head less accurate, asks, and only after the user says so passes --confirmed-by-user."""
+    api = api_for(args, out)
+    _, h, _ = api.call("GET", "/v1/heads/{}".format(args.id))
+    c = h.get("photo_choice") or {}
+    if h.get("status") != "awaiting_photo_choice":
+        if c.get("status") == "continued" and args.go:
+            out.say("Already answered: the head is built without {} photo(s); it is {}.".format(len(c.get("left_out") or []), h.get("status")))
+        elif h.get("status") == "failed" and (h.get("error") or {}).get("code") == "photo_choice_cancelled":
+            return out.result({"ok": True, "head": h}, "Head {} was cancelled; its credits went back to your balance.".format(h["id"]))
+        else:
+            raise FNError("Head {} is {} and is not waiting for a choice about its photos.".format(h.get("id"), h.get("status")),
+                          code="not_awaiting_photo_choice", exit_code=EXIT_ERROR, data={"head": h})
+    else:
+        go = bool(args.go)
+        if go and not args.confirmed_by_user:
+            # a person at a terminal answers themselves; an agent never reaches this branch with yes
+            if out.json or not (sys.stdin and sys.stdin.isatty()):
+                raise photo_choice_needed(api.base, h)
+            print("\n{} may show a different person than the main photo. Continuing builds the head from {} at no extra "
+                  "charge; fewer photos can make the head less accurate.\n".format(", ".join(photo_label(p) for p in c.get("photos") or []),
+                                                                                    remain_text(c.get("photos_left"))), file=sys.stderr)
+            try:
+                go = input("Type yes to continue without it (anything else keeps it waiting): ").strip().lower() in ("yes", "y")
+            except EOFError:
+                go = False
+            if not go:
+                raise photo_choice_needed(api.base, h)
+        body = {"choice": "continue", "leave_out": [p.get("id") for p in c.get("photos") or []]} if go else {"choice": "cancel"}
+        try:
+            _, h, _ = api.call("POST", "/v1/heads/{}/photo-choice".format(args.id), body=body)
+        except FNError as e:
+            if no_route(e):
+                raise FNError("This server does not take this answer through the API yet; choose in Factory.", code="not_available",
+                              exit_code=EXIT_ERROR, hint="{}/factory#/heads/{}".format(api.base, args.id))
+            raise
+        out.say("Continuing without that photo: the head is back in line." if go else "Cancelled: its credits went back to your balance.")
+        if not go:
+            return out.result({"ok": True, "head": h}, "Head {} cancelled; its credits went back to your balance.".format(h["id"]))
+    if not args.wait:
+        return out.result({"ok": True, "head": h, "next": "python faceninja.py status {} --wait".format(h["id"])},
+                          "Head {} is {}. Follow it: python faceninja.py status {} --wait".format(h["id"], h.get("status"), h["id"]))
+    out_dir = Path(args.out).expanduser().resolve()
+    if h.get("status") not in FINAL:
+        out.say("Waiting for {} (usually 10 to 20 minutes)...".format(h["id"]))
+        h = wait_head(api, out, h["id"], args.max_wait)
+    if h.get("status") != "completed":
+        raise head_failure(h, args.base)
+    saved, skipped = download_files(api, out, h["id"], parse_formats(args.formats), out_dir, args.arkit)
+    out.result({"ok": True, "id": h["id"], "status": "completed", "files": saved, "skipped": skipped, "out": str(out_dir)},
+               "Done: head {} saved to {}".format(h["id"], out_dir))
+
+
 def cmd_download(args, out):
     look, mo = parse_makeup(args.makeup, args.makeup_option)
     extra = {}
@@ -1742,12 +2088,21 @@ def cmd_download(args, out):
     api = api_for(args, out)
     if look and look != "none":
         out.say("Makeup look {} on head {} (free during the beta; one look a head; made when a builder is free, usually within minutes) ...".format(look, args.id))
-    saved, skipped = download_files(api, out, args.id, parse_formats(args.formats), Path(args.out).expanduser().resolve(), args.arkit, extra)
-    if (look or "version" in extra) and not saved and skipped:
+    file_opts = parse_file_options(args)   # 1.9.0
+    if file_opts and "version" in extra:
+        raise FNError("File options (--texture-size, --texture, --normal-map, --cornea, --scale) are made from the head's current version; leave out --version.",
+                      code="invalid_request", exit_code=EXIT_USAGE)
+    formats = parse_formats(args.formats)
+    if file_opts and not any(file_options_for(f, file_opts) for f in formats):
+        raise FNError("{} do not apply to {}. They shape GLB, FBX and OBJ (all of them) and STL and PLY (--scale only); the MetaHuman ZIP is always "
+                      "4K PNG with a DirectX normal map.".format(", ".join("--" + k.replace("_", "-") for k in file_opts), ", ".join(formats)),
+                      code="field_not_applicable", exit_code=EXIT_USAGE)
+    saved, skipped = download_files(api, out, args.id, formats, Path(args.out).expanduser().resolve(), args.arkit, extra, file_opts)
+    if (look or "version" in extra or file_opts) and not saved and skipped:
         # nothing of the look (or the version) could be had: say why instead of a quiet "0 files"
         raise FNError(skipped[0]["reason"], code="variant_not_available", data={"id": args.id, "skipped": skipped},
                       hint="Download the head as it is (without --makeup / --version); `status {}` shows what it has.".format(args.id))
-    out.result(dict({"ok": True, "id": args.id, "files": saved, "skipped": skipped}, **extra),
+    out.result(dict({"ok": True, "id": args.id, "files": saved, "skipped": skipped}, **extra, **({"file_options": file_opts} if file_opts else {})),
                "Saved {} file(s) to {}".format(len(saved), Path(args.out).expanduser().resolve()))
 
 
@@ -1776,8 +2131,264 @@ def cmd_list(args, out):
         q["status"] = args.status
     _, page, _ = api.call("GET", "/v1/heads?" + urllib.parse.urlencode(q))
     rows = page.get("data") or []
+    while getattr(args, "all", False) and page.get("next_cursor"):   # 1.9.0: every page, as Factory's "Load more"
+        _, page, _ = api.call("GET", "/v1/heads?" + urllib.parse.urlencode(dict(q, cursor=page["next_cursor"])))
+        rows += page.get("data") or []
     lines = ["{}  {:<10}  {}  {}".format(h["id"], h.get("status"), (h.get("created_at") or "")[:16].replace("T", " "), h.get("name") or "") for h in rows]
     out.result({"ok": True, "heads": rows, "next_cursor": page.get("next_cursor")}, "\n".join(lines) if lines else "No heads yet.")
+
+
+# ---- 1.9.0: the rest of what Factory does with a head and an account -------------------------------------------------
+
+def need_yes(args, message, data):
+    """A step that cannot be undone waits for the user's yes: exit 3 confirmation_required until --yes is given."""
+    if not getattr(args, "yes", False):
+        raise FNError(message + " Ask the user, then run the same command again with --yes.", code="confirmation_required",
+                      exit_code=EXIT_CONFIRM, data=data)
+
+
+def cmd_delete(args, out):
+    """DELETE /v1/heads/{id}, as Factory's Delete: a head still being built is cancelled and its credits go back to the balance
+    (deleting heads while they are built counts toward the pause on new heads, as failed heads do); a finished head and its
+    files are deleted for good (nothing is refunded for a finished head)."""
+    api = api_for(args, out)
+    _, h, _ = api.call("GET", "/v1/heads/{}".format(args.id))
+    status = h.get("status")
+    if status == "deleted":
+        return out.result({"ok": True, "id": args.id, "deleted": True, "was": "deleted"}, "Head {} was deleted already.".format(args.id))
+    running = status not in ("completed", "failed")
+    need_yes(args, ("Head {} is still being built ({}): deleting it cancels it and its credits go back to the balance, but heads deleted "
+                    "while they are built count toward the pause on new heads.".format(args.id, status)) if running else
+             ("Deleting head {} removes it, its files and its photos for good; nothing is refunded for a {} head.".format(args.id, status)),
+             {"id": args.id, "status": status, "running": running})
+    _, d, _ = api.call("DELETE", "/v1/heads/{}".format(args.id))
+    credits = (d.get("credits") or {}) if isinstance(d, dict) else {}
+    back = (credits.get("returned") or {}).get("credits") if isinstance(credits.get("returned"), dict) else None
+    out.result({"ok": True, "id": args.id, "deleted": True, "was": status, "cancelled": running, "credits_returned": back, "head": d},
+               "Deleted head {}{}.".format(args.id, " (cancelled; {} went back to your balance)".format(credits_text(back)) if running and back else
+                                         " (cancelled; its credits went back to your balance)" if running else ""))
+
+
+def cmd_photos(args, out):
+    """A head's own photos, while they are kept (7 days after it finished): list them, save them (--download DIR), save all
+    as one ZIP (--zip FILE), or delete them now (--delete --yes)."""
+    api = api_for(args, out)
+    if args.delete:
+        need_yes(args, "Deleting the photos of head {} cannot be undone (the head and its files stay).".format(args.id), {"id": args.id})
+        _, h, _ = api.call("DELETE", "/v1/heads/{}/photos".format(args.id))
+        return out.result({"ok": True, "id": args.id, "photos_deleted": True, "retention": (h or {}).get("retention")},
+                          "Deleted the photos of head {} (the head and its files stay).".format(args.id))
+    _, p, _ = api.call("GET", "/v1/heads/{}/photos".format(args.id))
+    rows = p.get("photos") or []
+    state = p.get("state")
+    saved = []
+    if state != "kept" and (args.download or args.zip):
+        raise FNError("The photos of head {} are gone ({}{}).".format(args.id, state, ", " + p["deleted_at"] if p.get("deleted_at") else ""),
+                      code="photos_deleted", data={"id": args.id, "state": state})
+    if args.zip:
+        dest = Path(args.zip).expanduser().resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        n, sha = api.download(api.base + "/v1/heads/{}/photos/archive".format(args.id), dest, auth=True)
+        out.say("  saved {} ({:.1f} MB)".format(dest, n / 1e6))
+        saved.append({"path": str(dest), "bytes": n, "sha256": sha, "zip": True})
+    if args.download:
+        d = Path(args.download).expanduser().resolve()
+        d.mkdir(parents=True, exist_ok=True)
+        for ph in rows:
+            u = ph.get("download_url") or ph.get("url")
+            if not u:
+                continue
+            dest = d / safe_name("{:02d}-{}".format(int(ph.get("position") or 0) + 1, ph.get("filename") or ph.get("id")))
+            n, sha = api.download(u, dest, ph.get("bytes"))
+            out.say("  saved {}".format(dest))
+            saved.append({"id": ph.get("id"), "path": str(dest), "bytes": n, "sha256": sha})
+    lines = ["{}  {:<8} {}  {}".format(ph.get("id"), ph.get("kind") or "", ph.get("filename") or "", num(ph.get("bytes") or 0) + " bytes") for ph in rows]
+    when = "deleted on {}".format(p.get("delete_at")) if p.get("delete_at") else "kept until 7 days after the head finishes"
+    out.result({"ok": True, "id": args.id, "state": state, "delete_at": p.get("delete_at"), "deleted_at": p.get("deleted_at"),
+                "photos": [{k: v for k, v in ph.items() if k not in ("url", "download_url")} for ph in rows], "saved": saved},
+               ("\n".join(lines) + "\nPhotos {}.".format(when)) if state == "kept" else "The photos of head {} are gone ({}).".format(args.id, state))
+
+
+def cmd_webhooks(args, out):
+    """The account's webhook endpoints (Factory → Developers): list them with their recent deliveries, add one, remove one."""
+    api = api_for(args, out)
+    if args.add:
+        events = [e.strip() for e in (args.events or "").split(",") if e.strip()] or list(WEBHOOK_EVENTS)
+        for e in events:
+            if e not in WEBHOOK_EVENTS:
+                raise FNError("Unknown event {!r}. Use {}.".format(e, ", ".join(WEBHOOK_EVENTS)), code="invalid_request", exit_code=EXIT_USAGE)
+        _, w, _ = api.call("POST", "/v1/webhooks", body={"url": args.add, "events": events})
+        return out.result({"ok": True, "webhook": w},
+                          "Added webhook {} for {} ({}).\nSigning secret (shown once; keep it with the receiving server): {}".format(
+                              w.get("id"), w.get("url"), ", ".join(w.get("events") or []), w.get("secret")))
+    if args.remove:
+        api.call("DELETE", "/v1/webhooks/{}".format(args.remove))
+        return out.result({"ok": True, "removed": args.remove}, "Removed webhook {}.".format(args.remove))
+    _, page, _ = api.call("GET", "/v1/webhooks")
+    rows = page.get("data") or []
+    lines = ["{}  {}  {}".format(w.get("id"), w.get("url"), ",".join(w.get("events") or [])) for w in rows]
+    out.result({"ok": True, "webhooks": rows, "recent_deliveries": page.get("recent_deliveries") or []}, "\n".join(lines) if lines else "No webhooks.")
+
+
+def cmd_live(args, out):
+    """Private stream links of a head for OBS (Factory → Live → OBS): list, make one (--new), revoke one or all. The camera
+    work itself stays in the person's browser (Factory's Live); a link only shows the head it drives."""
+    api = api_for(args, out)
+    path = "/v1/heads/{}/live-links".format(args.id)
+    if args.new:
+        body = {}
+        if args.days is not None:
+            body["days"] = args.days
+        if args.label:
+            body["label"] = args.label
+        _, l, _ = api.call("POST", path, body=body)
+        return out.result({"ok": True, "link": {k: v for k, v in l.items() if k != "token"}, "url": l.get("url")},
+                          "Live link {} for head {} (until {}):\n{}\nAdd it as a Browser Source in OBS; anyone with the link sees the head, so revoke it when done.".format(
+                              l.get("id"), args.id, l.get("expires_at"), l.get("url")))
+    if args.revoke:
+        _, page, _ = api.call("GET", path)
+        ids = [l["id"] for l in (page.get("data") or []) if not l.get("revoked_at")] if args.revoke == "all" else [args.revoke]
+        for i in ids:
+            api.call("DELETE", "{}/{}".format(path, i))
+        return out.result({"ok": True, "revoked": ids}, "Revoked {} live link(s).".format(len(ids)))
+    _, page, _ = api.call("GET", path)
+    rows = page.get("data") or []
+    lines = ["{}  {}  until {}{}".format(l.get("id"), l.get("label") or "-", l.get("expires_at"), "  revoked" if l.get("revoked_at") else "") for l in rows]
+    out.result({"ok": True, "links": rows}, "\n".join(lines) if lines else "No live links for head {}.".format(args.id))
+
+
+def cmd_kit(args, out):
+    """The Creator Kit (the importers for your 3D tools and engines), included with the first purchase: --check says whether this
+    account may download it; otherwise it is saved to --out."""
+    api = api_for(args, out)
+    _, a, _ = api.call("GET", "/api/kit/access")
+    if args.check or not a.get("allowed"):
+        if not a.get("allowed") and not args.check:
+            raise FNError("The Creator Kit is included with your first purchase; this account has none yet.", code="kit_requires_purchase",
+                          hint="Buy credits once at {}/factory#/billing, then run kit again.".format(api.base), data={"access": a})
+        return out.result({"ok": True, "allowed": bool(a.get("allowed")), "version": a.get("version")},
+                          "Creator Kit {}: {}.".format(a.get("version") or "", "you may download it" if a.get("allowed") else "included with your first purchase"))
+    link = api.location("/api/kit/download")
+    d = Path(args.out).expanduser().resolve()
+    d.mkdir(parents=True, exist_ok=True)
+    dest = d / "faceninja-creator-kit-{}.zip".format(a.get("version") or "latest")
+    n, sha = api.download(link, dest)
+    out.result({"ok": True, "version": a.get("version"), "path": str(dest), "bytes": n, "sha256": sha},
+               "Saved the Creator Kit {} to {} ({:.1f} MB). Guide: {}/docs/creator-kit".format(a.get("version"), dest, n / 1e6, api.base))
+
+
+# ---- 1.9.0: buying credits (a payment link the person pays on), the purchase history, invites --------------------------
+
+def no_route(e):
+    """A server older than the route (before the Worker that has it) answers 404 "No route ...": feature detection."""
+    return isinstance(e, FNError) and e.status == 404 and "No route" in (e.message or "")
+
+
+def pack_for(packs, want):
+    """`want` is a pack id (head1, heads5, heads20) or a number of heads (1, 5, 20)."""
+    w = str(want).strip().lower()
+    for p in packs:
+        if w == str(p.get("id", "")).lower() or (w.isdigit() and int(w) == int(p.get("heads") or 0)):
+            return p
+    return None
+
+
+def pack_line(p):
+    return "{:<8} {:<7} {} ({}), ${:,.2f}".format(p.get("id"), p.get("name") or "", credits_text(p.get("credits") or 0), heads_text(p.get("heads") or 0), p.get("price") or 0)
+
+
+def cmd_buy(args, out):
+    """Buy credits: a link to the payment page for one pack. The person opens it in a browser signed in to this account and
+    pays there (nothing is charged until they do; no saved card is used). Without PACK: the packs and their prices.
+    --wait: wait until the payment has added the credits."""
+    api = api_for(args, out)
+    a = account(api)
+    prices = a.get("prices") or {}
+    packs = [p for p in (prices.get("packs") or []) if isinstance(p, dict)]
+    billing = "{}/factory#/billing".format(api.base)
+    if prices.get("payments") is False:
+        raise FNError("Credits are not on sale yet.", code="not_available", hint="Download the free sample heads meanwhile: {}/samples".format(api.base))
+    if not args.pack:
+        return out.result({"ok": True, "packs": packs, "credits": a.get("credits")},
+                          "\n".join(pack_line(p) for p in packs) + "\nBuy one: python faceninja.py buy PACK (the user pays on the page it gives).")
+    p = pack_for(packs, args.pack)
+    if not p:
+        raise FNError("Unknown pack {!r}. Packs: {}.".format(args.pack, ", ".join("{} ({} heads)".format(x.get("id"), x.get("heads")) for x in packs)),
+                      code="invalid_request", exit_code=EXIT_USAGE)
+    body = {"pack": p["id"]}
+    if args.promo:
+        body["promo_code"] = args.promo.strip().upper()
+    if args.country:
+        body["country"] = args.country.strip().upper()
+    try:
+        _, c, _ = api.call("POST", "/v1/billing/checkout", body=body, retries=1)
+    except FNError as e:
+        if no_route(e):
+            raise FNError("This server does not sell credits through the API yet.", code="not_available", hint="Buy them at {}".format(billing))
+        raise
+    pay = c.get("pay")
+    pct = c.get("discount_percent")
+    say = ("Payment page for {} ({}): ${:,.2f}{}.\n{}\nThe user opens this link in a browser signed in as {} and pays there "
+           "(tax, if any, is added on that page). Nothing is charged until they do.").format(
+        p.get("name"), credits_text(c.get("total_credits") or p.get("credits") or 0), pay if pay is not None else p.get("price") or 0,
+        " ({} % off: {})".format(pct, c.get("discount_kind")) if pct else "", c.get("url"), a.get("email"))
+    result = {"ok": True, "checkout_id": c.get("checkout_id"), "url": c.get("url"), "pack": c.get("pack"), "pay_usd": pay,
+              "discount_percent": pct, "discount_kind": c.get("discount_kind"), "promo_skipped": c.get("promo_skipped"), "status": "open"}
+    if not args.wait:
+        return out.result(result, say)
+    out.say(say)
+    out.say("Waiting for the payment (Ctrl-C stops waiting; the link keeps working) ...")
+    start = time.time()
+    while True:
+        _, page, _ = api.call("GET", "/v1/billing/purchases")
+        row = next((x for x in (page.get("data") or []) if x.get("id") == c.get("checkout_id")), None)
+        if row and row.get("status") == "paid":
+            a2 = account(api)
+            result.update(status="paid", credits=a2.get("credits"))
+            return out.result(result, "Paid: {} added. Balance: {}.".format(credits_text(row.get("credits") or 0), credits_text(a2.get("credits") or 0)))
+        if row and row.get("status") not in (None, "open"):
+            raise FNError("The payment ended as {}.".format(row.get("status")), code="payment_" + str(row.get("status")), data={"checkout_id": c.get("checkout_id")})
+        if args.max_wait and time.time() - start > args.max_wait:
+            raise FNError("Not paid yet.", code="still_waiting", exit_code=EXIT_PENDING, data={"checkout_id": c.get("checkout_id"), "url": c.get("url")},
+                          hint="The link keeps working: the user can pay later. `purchases` shows it once paid.")
+        time.sleep(10)
+
+
+def cmd_purchases(args, out):
+    """The account's purchases: amount, credits, date and status (invoices are in Factory → Billing)."""
+    api = api_for(args, out)
+    try:
+        _, page, _ = api.call("GET", "/v1/billing/purchases")
+        rows = page.get("data") or []
+        while args.all and page.get("has_more") and rows:
+            _, page, _ = api.call("GET", "/v1/billing/purchases?" + urllib.parse.urlencode({"before": rows[-1]["created_at"]}))
+            rows += page.get("data") or []
+    except FNError as e:
+        if no_route(e):
+            raise FNError("This server does not list purchases through the API yet.", code="not_available",
+                          hint="See them at {}/factory#/billing".format(api.base))
+        raise
+    lines = ["{}  {}  {:<9} {:<8} {}  ${:,.2f}".format(r.get("id"), (r.get("created_at") or "")[:10], r.get("status") or "", (r.get("pack") or {}).get("name") or "",
+                                                     credits_text(r.get("credits") or 0), r.get("amount") or 0) for r in rows]
+    out.result({"ok": True, "purchases": rows}, ("\n".join(lines) if lines else "No purchases yet.") +
+               "\nInvoices: {}/factory#/billing".format(api.base))
+
+
+def cmd_referral(args, out):
+    """The account's invite link and what it brought (read-only)."""
+    api = api_for(args, out)
+    try:
+        _, r, _ = api.call("GET", "/v1/referral")
+    except FNError as e:
+        if no_route(e):
+            raise FNError("This server does not show invites through the API yet.", code="not_available",
+                          hint="See them at {}/factory#/billing".format(api.base))
+        raise
+    out.result({"ok": True, "referral": r},
+               "Invite link: {}\nA new account made through it gets {} % off its first purchase (for {} days); after that first payment you "
+               "both get a {} % coupon.\nInvited {}, active {}, paying {}. Terms: {}{}".format(
+                   r.get("url"), r.get("referee_discount_percent"), r.get("valid_days"), r.get("reward_coupon_percent"),
+                   r.get("invited"), r.get("active"), r.get("paying"), api.base, r.get("terms_url") or ""))
 
 
 def people_in(folder, per_person):
@@ -1876,6 +2487,9 @@ def cmd_batch(args, out):
                     out.say("  {}  {:<24} {}".format(time.strftime("%H:%M:%S"), r["name"][:24], head_line(h)))
                     r["last"] = head_line(h)
                 r["status"] = h.get("status")
+                if h.get("status") in USER_WAITS:   # 1.9.1: only the user can move it; listed at the end with its command
+                    pending.discard(hid)
+                    r["waiting"] = h.get("status")
                 if h.get("status") in FINAL:
                     pending.discard(hid)
                     if h["status"] == "completed":
@@ -1891,14 +2505,20 @@ def cmd_batch(args, out):
         r.pop("last", None)
     done = [r for r in results.values() if r["status"] == "completed"]
     failed = [r for r in results.values() if r["status"] in ("failed", "deleted")]
-    running = [r for r in results.values() if r["status"] not in FINAL]
-    out.result({"ok": not failed and not running, "heads": list(results.values()), "completed": len(done), "failed": len(failed), "running": len(running),
-                "out": str(out_dir)},
-               "Batch: {} completed, {} failed, {} still running. Files in {}{}".format(
-                   len(done), len(failed), len(running), out_dir,
-                   "\nRun the same batch command again to keep waiting; nothing is created twice." if running else ""))
+    waiting = [r for r in results.values() if r["status"] in USER_WAITS]
+    running = [r for r in results.values() if r["status"] not in FINAL and r["status"] not in USER_WAITS]
+    asks = "".join("\n{} ({}) waits for the user: {}".format(r["name"], r["id"], "python faceninja.py choose {} ...".format(r["id"]) if r["status"] == "awaiting_photo_choice"
+                                                              else "python faceninja.py confirm {} ...".format(r["id"])) for r in waiting)
+    out.result({"ok": not failed and not running and not waiting, "heads": list(results.values()), "completed": len(done), "failed": len(failed),
+                "running": len(running), "waiting_for_user": len(waiting), "out": str(out_dir)},
+               "Batch: {} completed, {} failed, {} still running{}. Files in {}{}{}".format(
+                   len(done), len(failed), len(running), ", {} waiting for the user".format(len(waiting)) if waiting else "", out_dir,
+                   "\nRun the same batch command again to keep waiting; nothing is created twice." if running else "",
+                   asks + ("\nRun status ID for what each one asks; only the user answers." if waiting else "")))
     if running:
         sys.exit(EXIT_PENDING)
+    if waiting:
+        sys.exit(EXIT_PHOTO_CHOICE if any(r["status"] == "awaiting_photo_choice" for r in waiting) else EXIT_LIKENESS)
     if failed:
         sys.exit(EXIT_FAILED)
 
@@ -2461,7 +3081,7 @@ def main(argv=None):
     sub.add_parser("balance", parents=[common], help="credits left (and the heads they make) and what a head costs").set_defaults(fn=cmd_balance)
 
     def head_opts(p):
-        p.add_argument("--formats", default="glb,zip", help="what to download: glb,fbx,obj,stl,ply,zip (MetaHuman ZIP) or all (default glb,zip)")
+        p.add_argument("--formats", default="glb,zip", help="what to download: " + FORMATS_HELP + " (default glb,zip)")
         p.add_argument("--out", default="faceninja-out", help="folder for the files (default ./faceninja-out)")
         w = p.add_mutually_exclusive_group()
         w.add_argument("--wait", dest="wait", action="store_true", default=True, help="wait and download (default)")
@@ -2472,6 +3092,8 @@ def main(argv=None):
         a.add_argument("--static", dest="arkit", action="store_false", help="GLB/FBX without blendshapes")
         p.add_argument("--dry-run", action="store_true", help="show the cost and balance, upload and spend nothing")
         p.add_argument("--refine", type=int, metavar="0-30", help="a slightly slimmer, sharper face, in percent (default 0: exactly as in the photos)")
+        p.add_argument("--no-groom", action="store_true", help="no hair groom recipe (default: the head comes with one)")
+        p.add_argument("--stubble", type=str.lower, choices=("keep", "none"), help="keep (default) or remove stubble from the skin")
         makeup_opts(p, "a makeup look for the skin, free: " + ", ".join(MAKEUP_LOOKS) + " (default none)")
 
     def makeup_opts(p, look_help):
@@ -2523,15 +3145,38 @@ def main(argv=None):
     a.add_argument("--static", dest="arkit", action="store_false")
     s.set_defaults(fn=cmd_confirm_likeness)
 
-    s = sub.add_parser("download", parents=[common], help="download a finished head's files")
+    s = sub.add_parser("choose", parents=[common], help="answer a head that asks about a photo that may show a different person (exit 77)")
     s.add_argument("id")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--continue", dest="go", action="store_true",
+                   help="build the head without the photo(s) it asks about (no new charge; fewer photos can make it less accurate)")
+    g.add_argument("--cancel", dest="go", action="store_false", help="do not build it: its credits go back to the balance")
+    s.add_argument("--confirmed-by-user", action="store_true",
+                   help="the user saw the photo(s) just now and chose to continue (an agent passes this only after asking the user)")
+    s.add_argument("--wait", action="store_true", help="after continuing, wait for the head and download its files")
+    s.add_argument("--max-wait", type=int, default=0, help="stop waiting after this many seconds (exit 75)")
     s.add_argument("--formats", default="glb,zip")
+    s.add_argument("--out", default="faceninja-out")
+    a = s.add_mutually_exclusive_group()
+    a.add_argument("--arkit", dest="arkit", action="store_true", default=None)
+    a.add_argument("--static", dest="arkit", action="store_false")
+    s.set_defaults(fn=cmd_choose)
+
+    s = sub.add_parser("download", parents=[common], help="download a finished head's files (models, its extra files, the premium preview)")
+    s.add_argument("id")
+    s.add_argument("--formats", default="glb,zip", help="what to download: " + FORMATS_HELP + " (default glb,zip)")
     s.add_argument("--out", default="faceninja-out")
     a = s.add_mutually_exclusive_group()
     a.add_argument("--arkit", dest="arkit", action="store_true", default=None)
     a.add_argument("--static", dest="arkit", action="store_false")
     s.add_argument("--version", type=int, metavar="N", help="an earlier version of the head (see status); default: the current one")
     makeup_opts(s, "the files with a makeup look (free during the beta, one look a head; none: a head ordered with a look, without it)")
+    # 1.9.0: the API's file options (a file made on request the first time, usually within a minute)
+    s.add_argument("--texture-size", dest="texture_size", type=str.lower, choices=FILE_OPTIONS["texture_size"], help="texture size of GLB, FBX and OBJ (default 4k)")
+    s.add_argument("--texture", type=str.lower, choices=FILE_OPTIONS["texture"], help="texture files of GLB, FBX and OBJ: jpg (default), png, or none")
+    s.add_argument("--normal-map", dest="normal_map", type=str.lower, choices=FILE_OPTIONS["normal_map"], help="normal map convention of GLB, FBX and OBJ (default opengl)")
+    s.add_argument("--cornea", type=str.lower, choices=FILE_OPTIONS["cornea"], help="eye cornea of the GLB: blend (default), transmission or none (OBJ and FBX: none only)")
+    s.add_argument("--scale", type=str.lower, choices=FILE_OPTIONS["scale"], help="standard (default) or measured (sized from the eyes' irises); GLB, FBX, OBJ, STL, PLY")
     s.set_defaults(fn=cmd_download)
 
     batch_desc = ("One head per photo in a folder, or per subfolder with --per-person-subfolders. Photos only: a scan is made "
@@ -2554,7 +3199,58 @@ def main(argv=None):
     s = sub.add_parser("list", parents=[common], help="your heads, newest first")
     s.add_argument("--limit", type=int, default=20)
     s.add_argument("--status")
+    s.add_argument("--all", action="store_true", help="every page, not only the newest --limit heads")
     s.set_defaults(fn=cmd_list)
+
+    # 1.9.0: the rest of Factory's head page and Developers page
+    s = sub.add_parser("delete", parents=[common], help="delete a head (a head still being built is cancelled and its credits go back)")
+    s.add_argument("id")
+    s.add_argument("--yes", action="store_true", help="the user confirmed (it cannot be undone)")
+    s.set_defaults(fn=cmd_delete)
+
+    s = sub.add_parser("photos", parents=[common], help="a head's own photos: list, save, save as one ZIP, or delete them now")
+    s.add_argument("id")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--delete", action="store_true", help="delete the photos now (the head and its files stay); needs --yes")
+    g.add_argument("--download", metavar="DIR", help="save every photo into DIR")
+    s.add_argument("--zip", metavar="FILE", help="save all photos as one ZIP file")
+    s.add_argument("--yes", action="store_true", help="the user confirmed the deletion")
+    s.set_defaults(fn=cmd_photos)
+
+    s = sub.add_parser("webhooks", parents=[common], help="the account's webhook endpoints: list (with recent deliveries), add, remove")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--add", metavar="URL", help="an https URL that receives head events (the signing secret is shown once)")
+    g.add_argument("--remove", metavar="ID", help="remove this endpoint")
+    s.add_argument("--events", help="with --add: a comma list of " + ", ".join(WEBHOOK_EVENTS) + " (default all)")
+    s.set_defaults(fn=cmd_webhooks)
+
+    s = sub.add_parser("live", parents=[common], help="a head's private stream links for OBS: list, make one, revoke")
+    s.add_argument("id")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--new", action="store_true", help="make a link (shown once)")
+    g.add_argument("--revoke", metavar="LINK|all", help="revoke one link, or all of this head's")
+    s.add_argument("--days", type=int, help="with --new: how long the link works, 1 to 90 days (default 30)")
+    s.add_argument("--label", help="with --new: a name for the link")
+    s.set_defaults(fn=cmd_live)
+
+    s = sub.add_parser("kit", parents=[common], help="download the Creator Kit (included with the first purchase)")
+    s.add_argument("--out", default="faceninja-out", help="folder for the ZIP (default ./faceninja-out)")
+    s.add_argument("--check", action="store_true", help="only say whether this account may download it")
+    s.set_defaults(fn=cmd_kit)
+
+    s = sub.add_parser("buy", parents=[common], help="buy credits: a payment page link the user opens and pays on (without PACK: the packs)")
+    s.add_argument("pack", nargs="?", metavar="PACK", help="a pack id (head1, heads5, heads20) or its number of heads (1, 5, 20)")
+    s.add_argument("--promo", metavar="CODE", help="a promotion code")
+    s.add_argument("--country", metavar="CC", help="the buyer's billing country (two letters), for the currency and tax; default: where the request comes from")
+    s.add_argument("--wait", action="store_true", help="wait until the user has paid and the credits are on the balance")
+    s.add_argument("--max-wait", type=int, default=0, help="with --wait: stop waiting after this many seconds (exit 75; the link keeps working)")
+    s.set_defaults(fn=cmd_buy)
+
+    s = sub.add_parser("purchases", parents=[common], help="the account's purchases (amount, credits, date, status; invoices are in Factory)")
+    s.add_argument("--all", action="store_true", help="every page")
+    s.set_defaults(fn=cmd_purchases)
+
+    sub.add_parser("referral", parents=[common], help="the account's invite link and what it brought").set_defaults(fn=cmd_referral)
 
     s = sub.add_parser("logout", parents=[common], help="revoke and forget the saved key")
     s.add_argument("--keep-key", action="store_true", help="forget the key here but leave it valid on the server")
@@ -2616,15 +3312,20 @@ def main(argv=None):
                 err["request_id"] = e.request_id
             if (e.data or {}).get("retry_after"):
                 err["retry_after_s"] = e.data["retry_after"]
-            if (e.data or {}).get("kind"):   # photo_not_accepted: not_original, no_single_face or blank
+            if (e.data or {}).get("kind"):   # photo_not_accepted: not_original, no_single_face, blank or small_face; rate_limited: refused_requests
                 err["kind"] = e.data["kind"]
-            extra = {k: v for k, v in (e.data or {}).items() if k not in ("retry_after", "kind")}
+            for k in BACKOFF_FIELDS:   # 1.10.0: when the account may send the next request, and what was refused
+                if k in (e.data or {}):
+                    err[k] = e.data[k]
+            extra = {k: v for k, v in (e.data or {}).items() if k not in ("retry_after", "kind") + BACKOFF_FIELDS}
             extra.update(out.extra)
             print(json.dumps(dict({"ok": False, "error": err}, **extra), indent=2, default=str), flush=True)
         else:
             print("Error: {}".format(e.message), file=sys.stderr)
             if e.hint:
                 print("  {}".format(e.hint), file=sys.stderr)
+            if (e.data or {}).get("next_eligible_at"):   # 1.10.0: when the next request may go
+                print("  The next request may be sent at {} (in {} s).".format(e.data["next_eligible_at"], e.data.get("retry_after") or "?"), file=sys.stderr)
             if e.request_id:
                 print("  (request id {})".format(e.request_id), file=sys.stderr)
         return e.exit_code

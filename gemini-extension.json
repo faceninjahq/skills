@@ -1,5 +1,5 @@
 {
   "name": "faceninja",
-  "version": "1.8.4",
-  "description": "Turn a photo into a finished MetaHuman head from your AI agent: 52 ARKit blendshapes, 4K skin, GLB, FBX or a MetaHuman ZIP. Paid service: 100 credits (USD 9.99) per head."
+  "version": "1.10.3",
+  "description": "Photo to MetaHuman from your AI agent: a MetaHuman head from a photo, with 52 ARKit blendshapes, 4K skin, GLB, FBX or a MetaHuman ZIP for Unreal Engine 5. Paid service: 100 credits (USD 9.99) per head."
 }

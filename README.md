@@ -1,8 +1,10 @@
-# FaceNinja skill for AI agents
+# FaceNinja: photo to MetaHuman (agent skill)
 
-Turn a photo into a finished MetaHuman head from your AI agent. This repository holds the open-source (MIT) FaceNinja
-agent skill: a `SKILL.md` your agent reads and a small Python command-line client (standard library only) that calls
-the [FaceNinja](https://faceninja.net/?utm_source=github&utm_medium=referral&utm_campaign=skill_repo) API.
+**Photo to MetaHuman** from your AI agent: make a **MetaHuman head from a photo** or a selfie, with the **52 ARKit
+blendshapes**, 4K skin textures and GLB, FBX or a MetaHuman ZIP for Unreal Engine 5. This repository holds the
+open-source (MIT) FaceNinja agent skill for Claude Code, Codex, Cursor, Gemini CLI and other agents: a `SKILL.md` your
+agent reads and a small Python command-line client (standard library only) that calls the
+[FaceNinja](https://faceninja.net/?utm_source=github&utm_medium=referral&utm_campaign=skill_repo) API.
 
 What you get for each head:
 
