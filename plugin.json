@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "faceninja",
+  "version": "1.10.3",
+  "description": "Photo to MetaHuman from your AI agent: a MetaHuman head from a photo, with 52 ARKit blendshapes, 4K skin, GLB, FBX or a MetaHuman ZIP for Unreal Engine 5. Paid service: 100 credits (USD 9.99) per head.",
+  "author": {
+    "name": "FaceNinja",
+    "email": "support@faceninja.net",
+    "url": "https://faceninja.net/?utm_source=github&utm_medium=referral&utm_campaign=skill_repo"
+  },
+  "homepage": "https://faceninja.net/agents?utm_source=github&utm_medium=referral&utm_campaign=skill_repo",
+  "repository": "https://github.com/faceninjahq/skills",
+  "license": "MIT",
+  "keywords": [
+    "metahuman",
+    "photo-to-3d",
+    "3d-head",
+    "arkit",
+    "blendshapes",
+    "unreal-engine",
+    "ue5",
+    "vtuber",
+    "glb",
+    "fbx"
+  ]
+}
